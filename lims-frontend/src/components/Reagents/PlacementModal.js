@@ -161,6 +161,7 @@ const AssignmentRow = ({
           onChange={(posId) => onChangePosition(index, posId)}
           showLabel={false}
           placeholder="Select shelf / position..."
+          inline
         />
       </div>
 
@@ -389,9 +390,12 @@ const PlacementModal = ({
     >
       <div
         style={{
+          // The card clips to its rounded corners; only the body scrolls,
+          // so the scrollbar no longer squares off the right-hand corners.
           backgroundColor: '#fff', borderRadius: '14px',
-          width: '100%', maxWidth: '640px',
-          maxHeight: '90vh', overflowY: 'auto',
+          width: '100%', maxWidth: '760px',
+          maxHeight: '92vh', overflow: 'hidden',
+          display: 'flex', flexDirection: 'column',
           boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
           animation: 'slideUp 0.2s ease-out',
         }}
@@ -401,6 +405,7 @@ const PlacementModal = ({
         <div style={{
           padding: '20px 24px 16px',
           borderBottom: '1px solid #edf2f7',
+          flexShrink: 0,
         }}>
           <div style={{
             display: 'flex', alignItems: 'center', gap: '10px',
@@ -428,7 +433,7 @@ const PlacementModal = ({
         </div>
 
         {/* Body */}
-        <div style={{ padding: '16px 24px' }}>
+        <div style={{ padding: '18px 24px 24px', flex: '1 1 auto', overflowY: 'auto', minHeight: '260px' }}>
           {/* Container summary */}
           <ContainerSummary containers={containers} action={action} />
 
@@ -548,6 +553,7 @@ const PlacementModal = ({
           padding: '16px 24px 20px',
           borderTop: '1px solid #edf2f7',
           display: 'flex', justifyContent: 'flex-end', gap: '10px',
+          flexShrink: 0, background: '#fff',
         }}>
           <button
             onClick={onClose}

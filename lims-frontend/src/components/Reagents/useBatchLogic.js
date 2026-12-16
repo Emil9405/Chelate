@@ -149,11 +149,15 @@ const useBatchLogic = (reagentId, isExpanded, onReagentsRefresh) => {
   }, [loadBatches, onReagentsRefresh]);
 
   const handleBatchUpdated = useCallback(() => {
+    // A quantity edit adds or removes bottles on the server: reload them too,
+    // otherwise the expanded card keeps showing the old sealed bottles.
+    const editedId = selectedBatch?.id;
     setShowEditBatch(false);
     setSelectedBatch(null);
     loadBatches();
+    if (editedId) loadContainers(editedId);
     onReagentsRefresh?.();
-  }, [loadBatches, onReagentsRefresh]);
+  }, [selectedBatch, loadBatches, loadContainers, onReagentsRefresh]);
 
   const handleDeleteBatch = useCallback(async (batch) => {
     if (!window.confirm(`Delete batch "${batch.batch_number}"?`)) return;

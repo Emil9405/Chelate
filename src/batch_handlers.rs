@@ -55,6 +55,10 @@ pub struct BatchResponse {
     pub placements: Option<Vec<PlacementWithRoom>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unplaced_quantity: Option<f64>,
+    /// Depleted batches only: how much was consumed (same rule as the
+    /// Depleted report: sum of write-offs, else original - quantity)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_quantity: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,6 +372,7 @@ pub async fn get_all_batches(
                 original_unit: None,
                 placements: None,
                 unplaced_quantity: None,
+                used_quantity: None,
                 container_count: if cnt_count > 0 { Some(cnt_count) } else { None },
                 location_summary: loc_sum,
                 opened_count: if cnt_count > 0 { Some(cnt_opened) } else { None },
@@ -450,6 +455,7 @@ pub async fn get_batch(
         original_unit: None,
         placements: None,
         unplaced_quantity: None,
+        used_quantity: None,
         container_count: None,
         opened_count: None,
         placed_count: None,
@@ -574,6 +580,7 @@ pub async fn create_batch(
         original_unit: None,
         placements: None,
         unplaced_quantity: None,
+        used_quantity: None,
         container_count: None,
         opened_count: None,
         placed_count: None,
@@ -582,6 +589,160 @@ pub async fn create_batch(
     };
 
     Ok(HttpResponse::Created().json(ApiResponse::success(response)))
+}
+
+/// Quantities closer than this are equal (same threshold as the container status machine)
+const QTY_EDIT_EPS: f64 = 0.001;
+
+fn tidy_qty(x: f64) -> f64 {
+    let r = (x * 1e9).round() / 1e9;
+    if r.abs() < 1e-9 { 0.0 } else { r }
+}
+
+/// Bring the batch's bottles in line with a quantity typed in the Edit form.
+///
+/// Invariant afterwards: SUM(quantity) of active bottles == `new_qty`
+/// (only for batches that are tracked by bottles at all).
+///
+/// More stock: new sealed bottles of `pack_size` (last one takes the rest).
+/// Less stock: an edit is a correction, not a write-off, so no usage_logs row.
+///   1. whole sealed bottles are removed, newest first, while they fit into
+///      the excess (they are marked disposed and journaled, never deleted,
+///      so printed labels and bottle history stay valid);
+///   2. what is left is trimmed from opened bottles, newest first, then from
+///      sealed ones. A trimmed sealed bottle stays sealed, with a smaller size.
+async fn sync_containers_to_quantity(
+    conn: &mut sqlx::SqliteConnection,
+    batch_id: &str,
+    new_qty: f64,
+    pack_size: Option<f64>,
+    user_id: &str,
+) -> ApiResult<()> {
+    use crate::container_history::{event, record_event, source, NewEvent};
+
+    #[derive(sqlx::FromRow)]
+    struct Bottle { id: String, quantity: f64, original_quantity: f64, is_opened: bool, status: String }
+
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batch_containers WHERE batch_id = ?")
+        .bind(batch_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if total == 0 {
+        // Batch is not tracked by bottles (never split) — nothing to sync
+        return Ok(());
+    }
+
+    let active: Vec<Bottle> = sqlx::query_as(
+        "SELECT id, quantity, original_quantity, is_opened, status FROM batch_containers \
+         WHERE batch_id = ? AND status NOT IN ('disposed', 'empty') \
+         ORDER BY sequence_number DESC"
+    )
+        .bind(batch_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let active_total: f64 = active.iter().map(|b| b.quantity).sum();
+    let delta = new_qty - active_total;
+
+    if delta > QTY_EDIT_EPS {
+        let size = pack_size.filter(|p| *p > QTY_EDIT_EPS).unwrap_or(delta);
+        if (delta / size).ceil() > 1000.0 {
+            return Err(ApiError::bad_request(
+                "This change would create more than 1000 bottles. Check the pack size."
+            ));
+        }
+        let mut seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_number), 0) FROM batch_containers WHERE batch_id = ?"
+        )
+            .bind(batch_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut remaining = delta;
+        while remaining > QTY_EDIT_EPS {
+            seq += 1;
+            let qty = tidy_qty(remaining.min(size));
+            sqlx::query(
+                "INSERT INTO batch_containers (id, batch_id, sequence_number, quantity, original_quantity, is_opened, status, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, 0, 'full', datetime('now'), datetime('now'))"
+            )
+                .bind(Uuid::new_v4().to_string())
+                .bind(batch_id)
+                .bind(seq)
+                .bind(qty)
+                .bind(qty)
+                .execute(&mut *conn)
+                .await?;
+            remaining -= qty;
+        }
+        log::info!("Batch {}: +{} added as new sealed bottles", batch_id, delta);
+        return Ok(());
+    }
+    if delta >= -QTY_EDIT_EPS {
+        return Ok(());
+    }
+
+    let mut excess = -delta;
+    let is_sealed = |b: &Bottle| !b.is_opened && b.status == "full";
+    let mut removed: Vec<&str> = Vec::new();
+
+    async fn remove_bottle(conn: &mut sqlx::SqliteConnection, id: &str, user_id: &str, qty: f64) -> ApiResult<()> {
+        let from: Option<String> = sqlx::query_scalar("SELECT position_id FROM batch_placements WHERE container_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM batch_placements WHERE container_id = ?")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE batch_containers SET quantity = 0, status = 'disposed', updated_at = datetime('now') WHERE id = ?")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        let mut ev = NewEvent::new(id, event::DISPOSED, source::WEB, Some(user_id));
+        ev.from_position = from.as_deref();
+        ev.quantity = Some(qty);
+        ev.quantity_after = Some(0.0);
+        ev.note = Some("Removed: batch quantity corrected in Edit");
+        record_event(conn, &ev).await
+    }
+
+    // 1. Whole sealed bottles, newest first
+    for b in active.iter().filter(|b| is_sealed(b)) {
+        if excess <= QTY_EDIT_EPS { break; }
+        if b.quantity <= excess + QTY_EDIT_EPS {
+            remove_bottle(&mut *conn, &b.id, user_id, b.quantity).await?;
+            excess -= b.quantity;
+            removed.push(&b.id);
+        }
+    }
+
+    // 2. Remainder: opened bottles first, then sealed, newest first
+    let rest = active.iter()
+        .filter(|b| !removed.contains(&b.id.as_str()))
+        .filter(|b| !is_sealed(b))
+        .chain(active.iter().filter(|b| !removed.contains(&b.id.as_str())).filter(|b| is_sealed(b)));
+    for b in rest {
+        if excess <= QTY_EDIT_EPS { break; }
+        let take = b.quantity.min(excess);
+        let left = tidy_qty(b.quantity - take);
+        excess -= take;
+        if left <= QTY_EDIT_EPS {
+            remove_bottle(&mut *conn, &b.id, user_id, b.quantity).await?;
+        } else if is_sealed(b) {
+            sqlx::query("UPDATE batch_containers SET quantity = ?, original_quantity = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(left).bind(left).bind(&b.id)
+                .execute(&mut *conn)
+                .await?;
+        } else {
+            let st = crate::consumption::compute_container_status(left, b.original_quantity);
+            sqlx::query("UPDATE batch_containers SET quantity = ?, status = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(left).bind(st).bind(&b.id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+
+    log::info!("Batch {}: bottles reduced by {} after edit", batch_id, -delta);
+    Ok(())
 }
 
 /// Обновить партию
@@ -685,6 +846,24 @@ pub async fn update_batch(
         sets.join(", ")
     );
 
+    // One transaction for the field update and the container sync, so the
+    // bottles can never disagree with the batch quantity. The first statement
+    // is a write, which takes SQLite's write lock up front (same pattern as
+    // consumption.rs): concurrent write-offs wait instead of racing.
+    let mut tx = app_state.db_pool.begin().await?;
+    sqlx::query("UPDATE batches SET id = id WHERE id = ?")
+        .bind(&batch_id)
+        .execute(&mut *tx)
+        .await?;
+    // Re-read under the lock: `existing` above may already be stale
+    let before: (f64, f64, String) = sqlx::query_as(
+        "SELECT quantity, COALESCE(original_quantity, quantity), status FROM batches WHERE id = ?"
+    )
+        .bind(&batch_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let (old_qty, old_original, old_status) = before;
+
     let mut query = sqlx::query(&sql);
 
     // Bind all dynamic values in order
@@ -705,65 +884,53 @@ pub async fn update_batch(
     query = query.bind(&batch_id);
     query = query.bind(&reagent_id);
 
-    query.execute(&app_state.db_pool).await?;
-    // === Sync containers when quantity changes ===
+    query.execute(&mut *tx).await?;
+
+    // === Sync containers and stock fields when the quantity changes ===
     if let Some(new_qty) = batch_data.quantity {
-        let old_qty = existing.quantity;
-        if (new_qty - old_qty).abs() > 0.001 {
-            // Check if containers exist for this batch
-            let container_total: Option<(f64,)> = sqlx::query_as(
-                "SELECT COALESCE(SUM(original_quantity), 0) FROM batch_containers WHERE batch_id = ? AND status != 'disposed'"
+        if (new_qty - old_qty).abs() > QTY_EDIT_EPS {
+            let pack_size = batch_data.pack_size.or(existing.pack_size);
+            sync_containers_to_quantity(&mut tx, &batch_id, new_qty, pack_size, &user_id).await?;
+
+            // original_quantity = "how much was received". An untouched batch
+            // follows the edit exactly; a batch already drawn from keeps its
+            // consumption history and moves by the same delta.
+            let new_original = if (old_qty - old_original).abs() <= QTY_EDIT_EPS {
+                new_qty
+            } else {
+                (old_original + (new_qty - old_qty)).max(new_qty)
+            };
+
+            // Status follows the new quantity unless the edit set it explicitly
+            let (has_containers, active): (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status NOT IN ('disposed','empty') THEN 1 ELSE 0 END), 0) \
+                 FROM batch_containers WHERE batch_id = ?"
             )
                 .bind(&batch_id)
-                .fetch_optional(&app_state.db_pool)
+                .fetch_one(&mut *tx)
                 .await?;
+            let status_sql = if batch_data.status.is_none()
+                && matches!(old_status.as_str(), "available" | "low_stock" | "depleted" | "expired")
+            {
+                // depleted -> available when stock comes back; expired stays expired
+                Some(crate::consumption::compute_batch_status(
+                    new_qty, new_original, has_containers > 0, active, &old_status,
+                ))
+            } else { None };
 
-            if let Some((current_container_total,)) = container_total {
-                if current_container_total > 0.0 {
-                    let delta = new_qty - current_container_total;
-                    if delta > 0.001 {
-                        // Quantity increased → create new container(s) for the difference
-                        let pack_size = batch_data.pack_size
-                            .or(existing.pack_size)
-                            .unwrap_or(delta);
-                        let mut remaining = delta;
-                        let max_seq: (i64,) = sqlx::query_as(
-                            "SELECT COALESCE(MAX(sequence_number), 0) FROM batch_containers WHERE batch_id = ?"
-                        )
-                            .bind(&batch_id)
-                            .fetch_one(&app_state.db_pool)
-                            .await?;
-                        let mut seq = max_seq.0;
-
-                        while remaining > 0.001 {
-                            seq += 1;
-                            let qty = if remaining >= pack_size { pack_size } else { remaining };
-                            let container_id = Uuid::new_v4().to_string();
-                            sqlx::query(
-                                "INSERT INTO batch_containers (id, batch_id, sequence_number, quantity, original_quantity, is_opened, status, created_at, updated_at) \
-                                VALUES (?, ?, ?, ?, ?, 0, 'full', datetime('now'), datetime('now'))"
-                            )
-                                .bind(&container_id)
-                                .bind(&batch_id)
-                                .bind(seq)
-                                .bind(qty)
-                                .bind(qty)
-                                .execute(&app_state.db_pool)
-                                .await?;
-                            remaining -= qty;
-                        }
-                        log::info!("Created new containers for batch {} (delta: +{})", batch_id, delta);
-                    } else if delta < -0.001 {
-                        // Quantity decreased → log warning, don't auto-delete containers
-                        log::warn!(
-                            "Batch {} quantity decreased by {}, but containers total {}. Manual container adjustment may be needed.",
-                            batch_id, delta.abs(), current_container_total
-                        );
-                    }
-                }
-            }
+            sqlx::query(
+                "UPDATE batches SET original_quantity = ?, status = COALESCE(?, status) WHERE id = ?"
+            )
+                .bind(new_original)
+                .bind(status_sql)
+                .bind(&batch_id)
+                .execute(&mut *tx)
+                .await?;
         }
     }
+
+    tx.commit().await?;
+    crate::container_handlers::sync_batch_location(&app_state.db_pool, &batch_id).await.ok();
 
     let batch: Batch = sqlx::query_as("SELECT * FROM batches WHERE id = ?")
         .bind(&batch_id)
@@ -803,6 +970,7 @@ pub async fn update_batch(
         original_unit: None,
         placements: None,
         unplaced_quantity: None,
+        used_quantity: None,
         container_count: None,
         opened_count: None,
         placed_count: None,
@@ -1137,6 +1305,29 @@ pub async fn get_batches_for_reagent(
         std::collections::HashMap::new()
     };
 
+    // Consumed amount for depleted batches (their quantity is 0)
+    let used_map: std::collections::HashMap<String, f64> = {
+        let depleted: Vec<&Batch> = batches.iter().filter(|b| b.status == "depleted").collect();
+        if depleted.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let placeholders = depleted.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT batch_id, SUM(quantity_used) FROM usage_logs WHERE batch_id IN ({}) GROUP BY batch_id",
+                placeholders
+            );
+            let mut q = sqlx::query_as::<_, (String, f64)>(&sql);
+            for b in &depleted { q = q.bind(&b.id); }
+            let logged: std::collections::HashMap<String, f64> =
+                q.fetch_all(&app_state.db_pool).await.unwrap_or_default().into_iter().collect();
+            depleted.iter().map(|b| {
+                let used = logged.get(&b.id).copied().filter(|u| *u > 0.0)
+                    .unwrap_or_else(|| (b.original_quantity - b.quantity).max(0.0));
+                (b.id.clone(), (used * 1e6).round() / 1e6)
+            }).collect()
+        }
+    };
+
     // Transform with container stats
     let response_batches: Vec<BatchResponse> = batches
         .into_iter()
@@ -1151,6 +1342,7 @@ pub async fn get_batches_for_reagent(
             };
 
     let loc_sum = location_map.get(&b.id).cloned();
+            let used_key = b.id.clone();
             BatchResponse {
                 id: b.id,
                 reagent_id: b.reagent_id,
@@ -1181,6 +1373,7 @@ pub async fn get_batches_for_reagent(
                 original_unit: None,
                 placements: None,
                 unplaced_quantity: None,
+                used_quantity: used_map.get(&used_key).copied(),
                 container_count: if cnt_count > 0 { Some(cnt_count) } else { None },
                 opened_count: if cnt_count > 0 { Some(cnt_opened) } else { None },
                 placed_count: if cnt_count > 0 { Some(cnt_placed) } else { None },

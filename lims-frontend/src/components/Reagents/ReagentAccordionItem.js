@@ -170,6 +170,15 @@ const CompactBatchRow = ({ batch, isActive, onClick, rooms, isMobile }) => {
   
   // Защита от объекта quantity
   const displayQuantity = getSafeValue(batch.quantity);
+  // A depleted batch has 0 left: show how much of it was used instead
+  const isDepleted = batch.status === 'depleted';
+  const usedQty = isDepleted
+    ? (batch.used_quantity ?? Math.max((Number(batch.original_quantity) || 0) - (Number(displayQuantity) || 0), 0))
+    : null;
+  const fmtUsed = (n) => Math.round(Number(n) * 1000) / 1000;
+  const quantityCell = isDepleted
+    ? <span title="Depleted: total amount used">used {fmtUsed(usedQty)} {batch.unit}</span>
+    : <>{displayQuantity} {batch.unit}</>;
 
   if (isMobile) {
     // Phone: two-line card instead of an 8-column grid row
@@ -189,7 +198,7 @@ const CompactBatchRow = ({ batch, isActive, onClick, rooms, isMobile }) => {
           <span style={{ ...accordionStyles.batchChevron, transform: isActive ? 'rotate(180deg)' : 'rotate(0deg)', width: '20px' }}>▼</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '0.8rem' }}>
-          <span style={{ ...accordionStyles.batchValue, fontWeight: 600 }}>{displayQuantity} {batch.unit}</span>
+          <span style={{ ...accordionStyles.batchValue, fontWeight: 600 }}>{quantityCell}</span>
           <CompactContainers batch={batch} />
           <span style={{ ...expiryStatus.style, marginLeft: 'auto' }}>{expiryStatus.text}</span>
         </div>
@@ -215,8 +224,8 @@ const CompactBatchRow = ({ batch, isActive, onClick, rooms, isMobile }) => {
       </div>
 
       {/* Quantity */}
-      <div style={accordionStyles.batchValue}>
-        {displayQuantity} {batch.unit}
+      <div style={{ ...accordionStyles.batchValue, ...(isDepleted ? { color: '#718096' } : null) }}>
+        {quantityCell}
       </div>
 
       {/* Status */}

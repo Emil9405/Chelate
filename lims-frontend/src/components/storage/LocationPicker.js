@@ -59,7 +59,13 @@ const styles = {
   clearBtn: { width: '18px', height: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', border: 'none', backgroundColor: '#f3f4f6', color: '#6b7280', cursor: 'pointer', fontSize: '10px', flexShrink: 0 },
 
   // Dropdown
-  dropdown: { position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '4px', backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', boxShadow: '0 10px 25px -3px rgba(0,0,0,0.12)', zIndex: 50, maxHeight: '320px', overflow: 'auto' },
+  // The frame clips to its rounded corners (overflow: hidden); only the list
+  // scrolls, so the scrollbar never cuts the corners and search stays on top.
+  dropdown: { position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '4px', backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', boxShadow: '0 10px 25px -3px rgba(0,0,0,0.12)', zIndex: 50, overflow: 'hidden', display: 'flex', flexDirection: 'column' },
+  // inline: the list is part of the page flow, so a modal around it grows with it
+  dropdownInline: { position: 'static', marginTop: '6px', boxShadow: '0 4px 12px -2px rgba(0,0,0,0.08)' },
+  list: { maxHeight: '280px', overflowY: 'auto' },
+  listInline: { maxHeight: '420px', overflowY: 'auto' },
   
   // Search
   searchInput: { width: '100%', padding: '10px 12px', border: 'none', borderBottom: '1px solid #f3f4f6', fontSize: '13px', outline: 'none', boxSizing: 'border-box' },
@@ -92,6 +98,7 @@ const LocationPicker = ({
   disabled = false,
   placeholder = 'Select storage location...',
   allowPartialSelection = false,
+  inline = false,  // dropdown in the normal flow instead of floating over content
 }) => {
   const [open, setOpen] = useState(false);
   const [hierarchy, setHierarchy] = useState([]);
@@ -99,6 +106,7 @@ const LocationPicker = ({
   const [search, setSearch] = useState('');
   const [searchResults, setSearchResults] = useState(null);
   const containerRef = useRef(null);
+  const dropdownRef = useRef(null);
 
   // Навигация: 'rooms' | { type: 'room', id, name } | { type: 'zone', id, name, roomName }
   const [level, setLevel] = useState('rooms');
@@ -154,6 +162,17 @@ const LocationPicker = ({
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
   }, []);
+
+  // Inline list grows the surrounding modal: keep it in view as it opens
+  // and as the user drills down (rooms -> zones -> positions)
+  useEffect(() => {
+    if (!inline || !open || !dropdownRef.current) return;
+    const el = dropdownRef.current;
+    const id = requestAnimationFrame(() => {
+      try { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch { /* old browsers */ }
+    });
+    return () => cancelAnimationFrame(id);
+  }, [inline, open, level, searchResults, loading]);
 
   // Поиск с debounce
   useEffect(() => {
@@ -306,7 +325,7 @@ const LocationPicker = ({
 
       {/* Dropdown */}
       {open && (
-        <div style={styles.dropdown}>
+        <div ref={dropdownRef} style={{ ...styles.dropdown, ...(inline ? styles.dropdownInline : {}) }}>
           {/* Search */}
           <input
             style={styles.searchInput}
@@ -350,6 +369,7 @@ const LocationPicker = ({
             </div>
           )}
 
+          <div style={inline ? styles.listInline : styles.list}>
           {/* Search results */}
           {searchResults !== null ? (
             searchResults.length === 0 ? (
@@ -442,6 +462,7 @@ const LocationPicker = ({
               </div>
             ))
           )}
+          </div>
         </div>
       )}
     </div>

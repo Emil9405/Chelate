@@ -475,12 +475,18 @@ const ViewBatchCard = ({ batch, reagent, rooms, isExpanded, onToggle, onAction, 
               📍 {batch.location_summary}
             </span>
           )}
-          <span style={{
-            fontSize: '0.8rem', fontWeight: '600',
-            color: available > 0 ? '#2d3748' : '#e53e3e',
-          }}>
-            {available} {batch.unit}
-          </span>
+          {batch.status === 'depleted' ? (
+            <span style={{ fontSize: '0.8rem', fontWeight: '600', color: '#718096' }} title="Depleted: total amount used">
+              used {Math.round(Number(batch.used_quantity ?? Math.max((Number(batch.original_quantity) || 0) - rawQty, 0)) * 1000) / 1000} {batch.unit}
+            </span>
+          ) : (
+            <span style={{
+              fontSize: '0.8rem', fontWeight: '600',
+              color: available > 0 ? '#2d3748' : '#e53e3e',
+            }}>
+              {available} {batch.unit}
+            </span>
+          )}
           <span style={{
             fontSize: '0.7rem', padding: '2px 8px', borderRadius: '4px',
             backgroundColor: sc.bg, color: sc.text, fontWeight: '600',

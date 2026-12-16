@@ -182,6 +182,8 @@ impl FieldWhitelist {
             // Container-aware поля (вычисляются из CTE container_stats)
             "container_count", "opened_count", "placed_count", "unplaced_count",
             "location_summary", "room_names",
+            // Consumption (usage CTE)
+            "used_quantity", "last_used_at",
             // Алиасы с таблицами
             "b.id", "b.reagent_id", "b.batch_number", "b.cat_number", "b.quantity",
             "b.original_quantity", "b.reserved_quantity", "b.unit", "b.expiry_date",

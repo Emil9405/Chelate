@@ -25,6 +25,7 @@ const ALLOWED_SORT_FIELDS: &[&str] = &[
     "expiration_status",
     "container_count", "opened_count", "placed_count", "unplaced_count",
     "location_summary", "room_names",
+    "used_quantity", "last_used_at",
 ];
 
 fn validate_sort_field(field: &str) -> Option<&'static str> {
@@ -75,6 +76,12 @@ pub struct BatchReportRow {
     pub unplaced_count: i64,
     pub location_summary: Option<String>,
     pub room_names: Option<String>,
+    /// How much of the batch was actually consumed: the sum of its write-offs
+    /// (usage_logs). Batches with no write-offs on record (imported, or zeroed
+    /// by an edit) fall back to original_quantity - quantity.
+    pub used_quantity: f64,
+    /// Last write-off (for a depleted batch: when it ran out)
+    pub last_used_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -300,6 +307,11 @@ const BASE_REPORT_QUERY: &str = r#"
         WHERE bc.status != 'disposed'
         GROUP BY bc.batch_id
     ),
+    usage_stats AS (
+        SELECT batch_id, SUM(quantity_used) AS used_sum, MAX(created_at) AS last_used_at
+        FROM usage_logs
+        GROUP BY batch_id
+    ),
     batch_data AS (
         SELECT
             b.id, b.reagent_id, r.name as reagent_name, b.batch_number, b.cat_number,
@@ -319,6 +331,10 @@ const BASE_REPORT_QUERY: &str = r#"
             COALESCE(cs.container_count, 0) - COALESCE(cs.placed_count, 0) as unplaced_count,
             cs.location_summary,
             cs.room_names,
+            CAST(ROUND(CASE WHEN COALESCE(us.used_sum, 0) > 0 THEN us.used_sum
+                            ELSE MAX(COALESCE(b.original_quantity, 0) - b.quantity, 0)
+                       END, 6) AS REAL) as used_quantity,
+            us.last_used_at,
             CASE WHEN b.expiry_date IS NULL THEN NULL
                  ELSE CAST((julianday(b.expiry_date) - julianday('now')) AS INTEGER)
             END as days_until_expiry,
@@ -331,6 +347,7 @@ const BASE_REPORT_QUERY: &str = r#"
         FROM batches b
         JOIN reagents r ON b.reagent_id = r.id AND r.deleted_at IS NULL
         LEFT JOIN container_stats cs ON cs.batch_id = b.id
+        LEFT JOIN usage_stats us ON us.batch_id = b.id
         WHERE b.deleted_at IS NULL
     )
     SELECT * FROM batch_data
@@ -417,6 +434,8 @@ pub async fn get_report_fields(
         field("quantity", "Quantity", "number", NUMBER, None),
         field("remaining_percent", "Remaining %", "number", &["gt", "gte", "lt", "lte"], None),
         field("reserved_quantity", "Reserved for Experiments", "number", NUMBER, None),
+        field("used_quantity", "Used (consumed)", "number", NUMBER, None),
+        field("last_used_at", "Last Used", "date", DATE_OPTIONAL, None),
         field("unit", "Unit", "text", &["eq", "ne"], None),
         // Dates
         field("expiry_date", "Expiry Date", "date", DATE_OPTIONAL, None),
@@ -591,19 +610,22 @@ fn build_csv_response(config: &ReportConfig, data: &[BatchReportRow]) -> HttpRes
     let mut csv_content = String::new();
     csv_content.push('\u{FEFF}'); // BOM для Excel
     csv_content.push_str(
-        "ID,Reagent,Batch Number,Quantity,Unit,Remaining %,Expiry Date,Days Left,Status,\
+        "ID,Reagent,Batch Number,Quantity,Unit,Remaining %,Used,Initial Qty,Last Used,Expiry Date,Days Left,Status,\
          Containers,Opened,Placed,Unplaced,Location,Rooms,Supplier,Manufacturer,Notes\r\n"
     );
 
     for row in data {
         csv_content.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
             escape_csv_field(&row.id),
             escape_csv_field(&row.reagent_name),
             escape_csv_field(&row.batch_number),
             row.quantity,
             escape_csv_field(&row.unit),
             row.remaining_percent.map(|p| p.to_string()).unwrap_or_default(),
+            row.used_quantity,
+            row.original_quantity,
+            row.last_used_at.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             row.expiry_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             row.days_until_expiry.map(|d| d.to_string()).unwrap_or_default(),
             escape_csv_field(&row.status),
@@ -656,7 +678,8 @@ fn build_xlsx_response(
         .map_err(|e| ApiError::InternalServerError(format!("XLSX sheet name: {}", e)))?;
 
     let headers = [
-        "ID", "Reagent", "Batch Number", "Quantity", "Unit", "Remaining %", "Expiry Date",
+        "ID", "Reagent", "Batch Number", "Quantity", "Unit", "Remaining %",
+        "Used", "Initial Qty", "Last Used", "Expiry Date",
         "Days Left", "Status", "Containers", "Opened", "Placed", "Unplaced",
         "Location", "Rooms", "Supplier", "Manufacturer", "Notes",
     ];
@@ -678,6 +701,15 @@ fn build_xlsx_response(
             ws.write_number(r, 5, p).ok();
         }
 
+        ws.write_number(r, 6, row.used_quantity).ok();
+        ws.write_number(r, 7, row.original_quantity).ok();
+        if let Some(d) = row.last_used_at {
+            let nd = d.naive_utc();
+            if let Ok(edt) = ExcelDateTime::from_ymd(nd.year() as u16, nd.month() as u8, nd.day() as u8) {
+                ws.write_datetime_with_format(r, 8, &edt, &date_fmt).ok();
+            }
+        }
+
         // Expiry date — как настоящая дата-ячейка
         if let Some(d) = row.expiry_date {
             let nd = d.naive_utc();
@@ -686,24 +718,24 @@ fn build_xlsx_response(
                 nd.month() as u8,
                 nd.day() as u8,
             ) {
-                ws.write_datetime_with_format(r, 6, &edt, &date_fmt).ok();
+                ws.write_datetime_with_format(r, 9, &edt, &date_fmt).ok();
             }
         }
 
         if let Some(d) = row.days_until_expiry {
-            ws.write_number(r, 7, d as f64).ok();
+            ws.write_number(r, 10, d as f64).ok();
         }
 
-        ws.write_string(r, 8, &row.status).ok();
-        ws.write_number(r, 9, row.container_count as f64).ok();
-        ws.write_number(r, 10, row.opened_count as f64).ok();
-        ws.write_number(r, 11, row.placed_count as f64).ok();
-        ws.write_number(r, 12, row.unplaced_count as f64).ok();
-        ws.write_string(r, 13, row.location_summary.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 14, row.room_names.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 15, row.supplier.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 16, row.manufacturer.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 17, row.notes.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 11, &row.status).ok();
+        ws.write_number(r, 12, row.container_count as f64).ok();
+        ws.write_number(r, 13, row.opened_count as f64).ok();
+        ws.write_number(r, 14, row.placed_count as f64).ok();
+        ws.write_number(r, 15, row.unplaced_count as f64).ok();
+        ws.write_string(r, 16, row.location_summary.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 17, row.room_names.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 18, row.supplier.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 19, row.manufacturer.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 20, row.notes.as_deref().unwrap_or("")).ok();
     }
 
     // Закрепляем шапку и автоширина колонок
