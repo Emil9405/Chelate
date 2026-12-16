@@ -194,6 +194,32 @@ async fn main() -> anyhow::Result<()> {
             .wrap(Logger::default())
             .wrap(Compress::default())
             .wrap(RequestLogger::new(metrics_arc.clone()))
+            // Frontend caching. index.html (and every SPA route that returns it)
+            // must be revalidated on each load: without Cache-Control the browser
+            // caches it heuristically for days after an update, keeps loading the
+            // old main.<hash>.js, and new features never show up. Hashed files
+            // under /static/ never change, so they can be cached for a year.
+            .wrap_fn(|req, srv| {
+                let path = req.path().to_owned();
+                let fut = actix_web::dev::Service::call(srv, req);
+                async move {
+                    let mut res = fut.await?;
+                    if !path.starts_with("/api/") && !path.starts_with("/auth/") && !path.starts_with("/health")
+                        && !res.headers().contains_key(header::CACHE_CONTROL)
+                    {
+                        let value = if path.starts_with("/static/") {
+                            "public, max-age=31536000, immutable"
+                        } else {
+                            "no-cache"
+                        };
+                        res.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_static(value),
+                        );
+                    }
+                    Ok(res)
+                }
+            })
             .app_data(web::Data::new(app_state.clone()))
             .app_data(web::Data::new(auth_service.clone()))
             .app_data(metrics.clone())
