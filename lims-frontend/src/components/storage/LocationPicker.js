@@ -71,9 +71,11 @@ const styles = {
   searchInput: { width: '100%', padding: '10px 12px', border: 'none', borderBottom: '1px solid #f3f4f6', fontSize: '13px', outline: 'none', boxSizing: 'border-box' },
 
   // Breadcrumb навигация
-  breadcrumb: { display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 12px', backgroundColor: '#f9fafb', borderBottom: '1px solid #f3f4f6', fontSize: '12px', color: '#6b7280' },
-  breadcrumbBtn: { background: 'none', border: 'none', color: '#6366f1', cursor: 'pointer', padding: '2px 4px', fontSize: '12px', borderRadius: '4px' },
-  breadcrumbCurrent: { color: '#374151', fontWeight: '500' },
+  // One line on any width: long names are cut with an ellipsis instead of
+  // wrapping word by word (narrow phone screens)
+  breadcrumb: { display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 12px', backgroundColor: '#f9fafb', borderBottom: '1px solid #f3f4f6', fontSize: '12px', color: '#6b7280', minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap' },
+  breadcrumbBtn: { background: 'none', border: 'none', color: '#6366f1', cursor: 'pointer', padding: '2px 4px', fontSize: '12px', borderRadius: '4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, flexShrink: 1 },
+  breadcrumbCurrent: { color: '#374151', fontWeight: '500', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, flexShrink: 0, maxWidth: '60%' },
 
   // Items в dropdown
   item: { display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px', cursor: 'pointer', fontSize: '13px', transition: 'background-color 0.1s', borderBottom: '1px solid #f9fafb' },
@@ -339,20 +341,20 @@ const LocationPicker = ({
           {!searchResults && level !== 'rooms' && (
             <div style={styles.breadcrumb}>
               <button
-                style={styles.breadcrumbBtn}
+                style={{ ...styles.breadcrumbBtn, flexShrink: 0 }}
                 onClick={() => setLevel('rooms')}
               >
                 Rooms
               </button>
               {level?.type === 'room' && (
                 <>
-                  <i className="fas fa-chevron-right" style={{ fontSize: '8px' }} />
+                  <i className="fas fa-chevron-right" style={{ fontSize: '8px', flexShrink: 0 }} />
                   <span style={styles.breadcrumbCurrent}>{level.name}</span>
                 </>
               )}
               {level?.type === 'zone' && (
                 <>
-                  <i className="fas fa-chevron-right" style={{ fontSize: '8px' }} />
+                  <i className="fas fa-chevron-right" style={{ fontSize: '8px', flexShrink: 0 }} />
                   <button
                     style={styles.breadcrumbBtn}
                     onClick={() => {
@@ -362,7 +364,7 @@ const LocationPicker = ({
                   >
                     {level.roomName}
                   </button>
-                  <i className="fas fa-chevron-right" style={{ fontSize: '8px' }} />
+                  <i className="fas fa-chevron-right" style={{ fontSize: '8px', flexShrink: 0 }} />
                   <span style={styles.breadcrumbCurrent}>{level.name}</span>
                 </>
               )}

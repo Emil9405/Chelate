@@ -216,12 +216,14 @@ const Reports = ({ user }) => {
           setAvailableFields(defaultFields);
         }
         setAvailableColumns(defaultColumns);
-        setVisibleColumns(defaultColumns.filter(c => c.visible !== false).map(c => c.field));
+        // Keep a column set chosen meanwhile (e.g. Depleted opened before this loaded)
+        setVisibleColumns(prev => (prev.length ? prev : defaultColumns.filter(c => c.visible !== false).map(c => c.field)));
       } catch (err) {
         console.error('Failed to load report metadata:', err);
         setAvailableFields(defaultFields);
         setAvailableColumns(defaultColumns);
-        setVisibleColumns(defaultColumns.filter(c => c.visible).map(c => c.field));
+        // Keep a column set chosen meanwhile (e.g. Depleted opened before this loaded)
+        setVisibleColumns(prev => (prev.length ? prev : defaultColumns.filter(c => c.visible).map(c => c.field)));
       }
     };
     loadMetadata();
