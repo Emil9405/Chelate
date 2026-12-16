@@ -300,6 +300,8 @@ pub struct LabelsRequest {
     pub batch_ids: Option<Vec<String>>,
     pub container_ids: Option<Vec<String>>,
     pub zone_id: Option<String>,
+    /// Several storage zones at once (e.g. a few cabinets of one lab)
+    pub zone_ids: Option<Vec<String>>,
     /// Also label empty containers (disposed ones are never labelled)
     pub include_empty: Option<bool>,
 }
@@ -307,12 +309,19 @@ pub struct LabelsRequest {
 pub async fn select_labels(pool: &SqlitePool, req: &LabelsRequest) -> ApiResult<Vec<ContainerLabel>> {
     let batch_ids = req.batch_ids.as_deref().unwrap_or(&[]);
     let container_ids = req.container_ids.as_deref().unwrap_or(&[]);
-    let zone_id = req.zone_id.as_deref().filter(|z| !z.is_empty());
+    // zone_id and zone_ids are merged into one de-duplicated list
+    let mut zone_ids: Vec<&str> = req.zone_ids.as_deref().unwrap_or(&[]).iter()
+        .map(String::as_str)
+        .chain(req.zone_id.as_deref())
+        .filter(|z| !z.is_empty())
+        .collect();
+    zone_ids.sort_unstable();
+    zone_ids.dedup();
 
-    if batch_ids.is_empty() && container_ids.is_empty() && zone_id.is_none() {
+    if batch_ids.is_empty() && container_ids.is_empty() && zone_ids.is_empty() {
         return Err(ApiError::bad_request("Select batches, containers or a storage zone"));
     }
-    if batch_ids.len() > MAX_IDS || container_ids.len() > MAX_IDS {
+    if batch_ids.len() > MAX_IDS || container_ids.len() > MAX_IDS || zone_ids.len() > MAX_IDS {
         return Err(ApiError::BadRequest(format!("At most {} ids per request", MAX_IDS)));
     }
 
@@ -328,9 +337,9 @@ pub async fn select_labels(pool: &SqlitePool, req: &LabelsRequest) -> ApiResult<
         any_of.push(format!("bc.id IN ({})", placeholders(container_ids.len())));
         params.extend(container_ids.iter().map(String::as_str));
     }
-    if let Some(z) = zone_id {
-        any_of.push("sp.zone_id = ?".to_string());
-        params.push(z);
+    if !zone_ids.is_empty() {
+        any_of.push(format!("sp.zone_id IN ({})", placeholders(zone_ids.len())));
+        params.extend(zone_ids.iter().copied());
     }
 
     let status_filter = if req.include_empty.unwrap_or(false) {
@@ -491,6 +500,14 @@ mod tests {
         }).await.unwrap();
         assert_eq!(by_zone.len(), 1);
         assert_eq!(by_zone[0].row.container_id, ID);
+
+        // several zones: the same bottle once, an unknown zone adds nothing
+        let by_zones = select_labels(&pool, &LabelsRequest {
+            zone_ids: Some(vec!["z1".into(), "z-none".into()]),
+            zone_id: Some("z1".into()),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(by_zones.len(), 1);
 
         assert!(select_labels(&pool, &LabelsRequest::default()).await.is_err());
     }

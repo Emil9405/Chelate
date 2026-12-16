@@ -1185,6 +1185,119 @@ const RoomSection = ({ room, onRefresh, onInventory }) => {
 const ACTIVE_CHECK_KEY = 'chelate.inventory.active';
 const readActiveCheck = () => { try { return localStorage.getItem(ACTIVE_CHECK_KEY) || null; } catch (_) { return null; } };
 
+// ==================== ЭТИКЕТКИ ИЗ НЕСКОЛЬКИХ ЗОН ====================
+
+// Pick any set of cabinets/fridges (across rooms), then print the Data Matrix
+// labels of every bottle placed in them in one sheet run.
+const MultiZoneLabelModal = ({ hierarchy, onClose }) => {
+  const [selected, setSelected] = useState(() => new Set());
+  const [printZones, setPrintZones] = useState(null);
+
+  const rooms = useMemo(() => (hierarchy || []).filter(r => (r.zones || []).length > 0), [hierarchy]);
+  const zoneById = useMemo(() => {
+    const m = new Map();
+    rooms.forEach(r => r.zones.forEach(z => m.set(z.id, { ...z, roomName: r.name })));
+    return m;
+  }, [rooms]);
+
+  const toggle = (ids, on) => setSelected(prev => {
+    const next = new Set(prev);
+    ids.forEach(id => (on ? next.add(id) : next.delete(id)));
+    return next;
+  });
+
+  const chosen = Array.from(selected).map(id => zoneById.get(id)).filter(Boolean);
+  const bottleCount = chosen.reduce((s, z) => s + (z.items_count || 0), 0);
+  const checkbox = { width: '16px', height: '16px', padding: 0, margin: 0, flexShrink: 0, cursor: 'pointer' };
+
+  if (printZones) {
+    const names = printZones.map(z => z.name);
+    return (
+      <LabelPrintModal
+        isOpen
+        onClose={onClose}
+        title={`Labels ${names.length} zones`}
+        subtitle={names.length <= 4 ? names.join(', ') : `${names.slice(0, 3).join(', ')} +${names.length - 3} more`}
+        selector={{ zone_ids: printZones.map(z => z.id) }}
+      />
+    );
+  }
+
+  return (
+    <div style={S.formOverlay} onClick={onClose}>
+      <div style={{ ...S.formModal, width: '560px', maxWidth: '95vw', display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 0 }}
+           onClick={e => e.stopPropagation()}>
+        <div style={{ padding: '20px 24px 12px', borderBottom: '1px solid #f3f4f6' }}>
+          <div style={{ ...S.formTitle, marginBottom: '4px' }}>
+            <DataMatrixIcon size={18} /> Bottle labels from several zones
+          </div>
+          <div style={{ fontSize: '13px', color: '#6b7280' }}>
+            Tick the cabinets and fridges whose bottles you want to label.
+          </div>
+          <div style={{ display: 'flex', gap: '12px', marginTop: '10px', fontSize: '12px' }}>
+            <button type="button" style={{ background: 'none', border: 'none', color: '#6366f1', cursor: 'pointer', padding: 0 }}
+              onClick={() => toggle(Array.from(zoneById.keys()), true)}>Select all</button>
+            <button type="button" style={{ background: 'none', border: 'none', color: '#6b7280', cursor: 'pointer', padding: 0 }}
+              onClick={() => setSelected(new Set())}>Clear</button>
+          </div>
+        </div>
+
+        <div style={{ flex: '1 1 auto', overflowY: 'auto', padding: '8px 24px', maxHeight: '55vh' }}>
+          {rooms.length === 0 && (
+            <div style={{ padding: '24px', textAlign: 'center', color: '#9ca3af', fontSize: '13px' }}>No storage zones yet.</div>
+          )}
+          {rooms.map(room => {
+            const ids = room.zones.map(z => z.id);
+            const n = ids.filter(id => selected.has(id)).length;
+            return (
+              <div key={room.id} style={{ padding: '8px 0', borderBottom: '1px solid #f3f4f6' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 600, fontSize: '14px', color: '#1f2937', cursor: 'pointer' }}>
+                  <input type="checkbox" style={checkbox}
+                    checked={n === ids.length}
+                    ref={el => { if (el) el.indeterminate = n > 0 && n < ids.length; }}
+                    onChange={e => toggle(ids, e.target.checked)} />
+                  {room.name}
+                  <span style={{ fontWeight: 400, fontSize: '12px', color: '#9ca3af' }}>{ids.length} zone{ids.length !== 1 ? 's' : ''}</span>
+                </label>
+                <div style={{ paddingLeft: '26px', marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                  {room.zones.map(z => {
+                    const t = getZoneTypeInfo(z.zone_type);
+                    return (
+                      <label key={z.id} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '13px', color: '#374151', cursor: 'pointer', padding: '4px 0' }}>
+                        <input type="checkbox" style={checkbox} checked={selected.has(z.id)}
+                          onChange={e => toggle([z.id], e.target.checked)} />
+                        <i className={`fas ${t.icon}`} style={{ color: t.color, width: '14px', textAlign: 'center' }} />
+                        <span style={{ flex: 1, minWidth: 0 }}>{z.name}</span>
+                        <span style={{ fontSize: '12px', color: z.items_count ? '#6b7280' : '#d1d5db' }}>
+                          {z.items_count || 0} item{z.items_count === 1 ? '' : 's'}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div style={{ ...S.formActions, marginTop: 0, padding: '14px 24px 18px', borderTop: '1px solid #f3f4f6', alignItems: 'center' }}>
+          <span style={{ marginRight: 'auto', fontSize: '12px', color: '#6b7280' }}>
+            {chosen.length} zone{chosen.length !== 1 ? 's' : ''} selected{chosen.length ? ` · ~${bottleCount} items` : ''}
+          </span>
+          <button style={S.btnSecondary} onClick={onClose}>Cancel</button>
+          <button
+            style={{ ...S.btnPrimary, opacity: chosen.length ? 1 : 0.5, cursor: chosen.length ? 'pointer' : 'not-allowed' }}
+            disabled={!chosen.length}
+            onClick={() => setPrintZones(chosen)}
+          >
+            Next: labels
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const LocationManager = ({ user }) => {
   const isMobile = useIsMobile();
   const allow = useMemo(() => ({
@@ -1215,6 +1328,7 @@ const LocationManager = ({ user }) => {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [showRoomForm, setShowRoomForm] = useState(false);
+  const [showMultiLabels, setShowMultiLabels] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -1293,6 +1407,13 @@ const LocationManager = ({ user }) => {
             onFocus={e => { e.target.style.borderColor = '#6366f1'; e.target.style.boxShadow = '0 0 0 3px rgba(99,102,241,0.1)'; }}
             onBlur={e => { e.target.style.borderColor = '#e5e7eb'; e.target.style.boxShadow = 'none'; }}
           />
+          <button
+            style={{ ...S.btnSecondary, padding: '8px 14px', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px' }}
+            onClick={() => setShowMultiLabels(true)}
+            title="Print bottle labels for several cabinets at once"
+          >
+            <DataMatrixIcon size={14} /> Print labels
+          </button>
           <button
             style={allow.createRoom ? S.addBtn : HIDDEN}
             onClick={() => setShowRoomForm(true)}
@@ -1375,6 +1496,10 @@ const LocationManager = ({ user }) => {
         ))
       )}
       </>)}
+
+      {showMultiLabels && (
+        <MultiZoneLabelModal hierarchy={hierarchy} onClose={() => setShowMultiLabels(false)} />
+      )}
 
       {/* Room Form Modal */}
       {showRoomForm && (
