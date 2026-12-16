@@ -9,6 +9,7 @@ import LabelPrintModal from '../labels/LabelPrintModal';
 import LocationLabelPrintModal from '../labels/LocationLabelPrintModal';
 import InventoryPanel from '../inventory/InventoryPanel';
 import { DataMatrixIcon } from '../labels/LabelIcons';
+import { buildZoneContentsDocument } from '../labels/zoneContentsSheet';
 import { can } from '../../utils/permissions';
 
 // What the signed-in user may change here (server: create_room, edit_room,
@@ -821,7 +822,7 @@ const PositionCard = ({ position, onEdit, onDelete }) => {
 
 // ==================== КАРТОЧКА ЗОНЫ ====================
 
-const ZoneSection = ({ zone, positions, onRefresh, onInventory }) => {
+const ZoneSection = ({ zone, positions, roomName, onRefresh, onInventory }) => {
   const allow = useContext(StoragePerms);
   const [expanded, setExpanded] = useState(false);
   const [showZoneForm, setShowZoneForm] = useState(false);
@@ -843,6 +844,37 @@ const ZoneSection = ({ zone, positions, onRefresh, onInventory }) => {
       onRefresh();
     } catch (err) {
       alert(err.message || 'Cannot delete zone');
+    }
+  };
+
+  // A4 list of every reagent in this zone, shelf by shelf
+  const handlePrintContents = async () => {
+    // Open the window inside the click: pop-up blockers allow it only here
+    const w = window.open('', '_blank');
+    if (!w) {
+      alert('The browser blocked the print window. Allow pop-ups for this site and try again.');
+      return;
+    }
+    w.document.write('<p style="font-family:sans-serif;padding:24px">Preparing the list…</p>');
+    try {
+      const data = await api.getZoneItems(zone.id);
+      const html = buildZoneContentsDocument(
+        {
+          name: zone.name,
+          zone_type_label: typeInfo.label,
+          storage_condition_label: zone.storage_condition
+            ? (STORAGE_CONDITIONS.find(c => c.value === zone.storage_condition)?.label || zone.storage_condition)
+            : null,
+        },
+        roomName,
+        Array.isArray(data) ? data : [],
+        { autoPrint: true, assetBase: window.location.origin },
+      );
+      w.document.open();
+      w.document.write(html);
+      w.document.close();
+    } catch (err) {
+      w.document.body.innerText = `Failed to load the zone contents: ${err.message || err}`;
     }
   };
 
@@ -899,6 +931,9 @@ const ZoneSection = ({ zone, positions, onRefresh, onInventory }) => {
           </button>
           <button style={{ ...S.btnSmall, ...(touch ? S.btnSmallTouch : null), color: '#6b46c1' }} onClick={() => setShowQr(true)} title="Print QR labels for this zone and its shelves" aria-label="Print location QR labels">
             <i className="fas fa-qrcode" style={{ fontSize: touch ? '14px' : '11px' }} />
+          </button>
+          <button style={{ ...S.btnSmall, ...(touch ? S.btnSmallTouch : null), color: '#374151' }} onClick={handlePrintContents} title="Print the list of reagents in this zone (A4)" aria-label="Print reagent list">
+            <i className="fas fa-print" style={{ fontSize: touch ? '14px' : '11px' }} />
           </button>
           <button style={{ ...S.btnSmall, ...(touch ? S.btnSmallTouch : null), color: '#2b6cb0' }} onClick={() => setShowLabels(true)} title="Print labels for the bottles in this zone" aria-label="Print labels">
             <DataMatrixIcon size={touch ? 15 : 12} />
@@ -1098,6 +1133,7 @@ const RoomSection = ({ room, onRefresh, onInventory }) => {
               key={zoneData.id}
               zone={zoneData}
               positions={zoneData.positions}
+              roomName={room.name}
               onRefresh={onRefresh}
               onInventory={onInventory}
             />

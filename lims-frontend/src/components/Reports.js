@@ -23,7 +23,14 @@ const ALLOWED_SORT_FIELDS = new Set([
   'expiration_status',
   'container_count', 'opened_count', 'placed_count', 'unplaced_count',
   'location_summary', 'room_names',
+  'used_quantity', 'last_used_at',
 ]);
+
+// A depleted batch has 0 left by definition: its report shows consumption
+const DEPLETED_COLUMNS = [
+  'reagent_name', 'batch_number', 'used_quantity', 'original_quantity',
+  'last_used_at', 'received_date', 'supplier',
+];
 
 const BATCH_STATUSES = ['available', 'low_stock', 'in_use', 'expired', 'depleted'];
 const EXPIRY_STATES = ['ok', 'warning', 'critical', 'expired', 'unknown'];
@@ -144,6 +151,8 @@ const Reports = ({ user }) => {
     { field: 'batch_number', label: 'Batch Number', data_type: 'text', operators: ['eq', 'like'], values: null },
     { field: 'cat_number', label: 'Catalog Number', data_type: 'text', operators: ['eq', 'like', 'is_null', 'is_not_null'], values: null },
     { field: 'reserved_quantity', label: 'Reserved for Experiments', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
+    { field: 'used_quantity', label: 'Used (consumed)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
+    { field: 'last_used_at', label: 'Last Used', data_type: 'date', operators: ['eq', 'gt', 'gte', 'lt', 'lte', 'is_null', 'is_not_null'], values: null },
     { field: 'unit', label: 'Unit', data_type: 'text', operators: ['eq', 'ne'], values: null },
     { field: 'location_summary', label: 'Location', data_type: 'text', operators: ['eq', 'like', 'is_null', 'is_not_null'], values: null },
     { field: 'room_names', label: 'Rooms', data_type: 'text', operators: ['like', 'is_null', 'is_not_null'], values: null },
@@ -162,6 +171,9 @@ const Reports = ({ user }) => {
     { field: 'batch_number', label: 'Batch #', data_type: 'text', visible: true, sortable: true },
     { field: 'quantity', label: 'Quantity', data_type: 'number', visible: true, sortable: true },
     { field: 'remaining_percent', label: 'Left %', data_type: 'number', visible: true, sortable: true },
+    { field: 'used_quantity', label: 'Used', data_type: 'number', visible: false, sortable: true },
+    { field: 'original_quantity', label: 'Initial qty', data_type: 'number', visible: false, sortable: true },
+    { field: 'last_used_at', label: 'Last Used', data_type: 'date', visible: false, sortable: true },
     { field: 'unit', label: 'Unit', data_type: 'text', visible: false, sortable: false },
     { field: 'expiry_date', label: 'Expiry Date', data_type: 'date', visible: true, sortable: true },
     { field: 'days_until_expiry', label: 'Days Left', data_type: 'number', visible: true, sortable: true },
@@ -214,6 +226,24 @@ const Reports = ({ user }) => {
     };
     loadMetadata();
   }, [defaultFields, defaultColumns]);
+
+  // Depleted batches get their own column set and newest-first order;
+  // leaving the preset brings the usual columns back.
+  const prevReportRef = useRef(activeReport);
+  useEffect(() => {
+    const prev = prevReportRef.current;
+    prevReportRef.current = activeReport;
+    if (prev === activeReport) return;
+    if (activeReport === 'depleted') {
+      setVisibleColumns(DEPLETED_COLUMNS);
+      setSortBy('last_used_at');
+      setSortOrder('DESC');
+    } else if (prev === 'depleted') {
+      setVisibleColumns(defaultColumns.filter(c => c.visible).map(c => c.field));
+      setSortBy('created_at');
+      setSortOrder('DESC');
+    }
+  }, [activeReport, defaultColumns]);
 
   // ==================== LOAD REPORT ====================
 
@@ -485,6 +515,21 @@ const Reports = ({ user }) => {
         );
       case 'received_date':
         return value ? new Date(value).toLocaleDateString() : '—';
+
+      case 'used_quantity':
+      case 'original_quantity': {
+        if (value === null || value === undefined) return '—';
+        const n = Math.round(Number(value) * 1000) / 1000;
+        return (
+          <span style={{ whiteSpace: 'nowrap', fontWeight: field === 'used_quantity' ? 600 : 400 }}>
+            {n} {item.unit || ''}
+          </span>
+        );
+      }
+      case 'last_used_at':
+        return value
+          ? new Date(value).toLocaleDateString()
+          : <span style={{ color: '#a0aec0' }} title="No write-offs on record">—</span>;
 
       case 'room_names': {
         if (!value) return <span style={{ color: '#a0aec0' }}>—</span>;

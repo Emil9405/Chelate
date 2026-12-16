@@ -426,3 +426,138 @@ async fn storage_delete_needs_delete_room() {
     assert!(check_room_permission(&researcher, RoomAction::Delete, pool).await.is_err());
     assert!(check_room_permission(&request_as("u-admin", UserRole::Admin), RoomAction::Delete, pool).await.is_ok());
 }
+
+// ==================== BATCH EDIT KEEPS BOTTLES IN SYNC ====================
+
+async fn add_bottles(pool: &SqlitePool, batch_id: &str, bottles: &[(f64, f64, bool)]) {
+    for (i, (qty, orig, opened)) in bottles.iter().enumerate() {
+        let status = crate::consumption::compute_container_status(*qty, *orig);
+        sqlx::query(
+            "INSERT INTO batch_containers (id, batch_id, sequence_number, quantity, original_quantity, is_opened, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+        )
+        .bind(format!("{}-c{}", batch_id, i + 1))
+        .bind(batch_id)
+        .bind(i as i64 + 1)
+        .bind(qty)
+        .bind(orig)
+        .bind(*opened as i32)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn edit_quantity(state: &web::Data<Arc<AppState>>, batch_id: &str, qty: f64) {
+    let body: crate::models::UpdateBatchRequest =
+        serde_json::from_value(serde_json::json!({ "quantity": qty })).unwrap();
+    crate::batch_handlers::update_batch(
+        state.clone(),
+        web::Path::from(("r1".to_string(), batch_id.to_string())),
+        web::Json(body),
+        "u-admin".to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+/// (sealed active bottles, opened active bottles, sum of active quantity)
+async fn bottle_state(pool: &SqlitePool, batch_id: &str) -> (i64, i64, f64) {
+    sqlx::query_as(
+        "SELECT COALESCE(SUM(CASE WHEN is_opened = 0 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN is_opened = 1 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(quantity), 0.0) \
+         FROM batch_containers WHERE batch_id = ? AND status NOT IN ('disposed', 'empty')",
+    )
+    .bind(batch_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[actix_rt::test]
+async fn editing_quantity_down_removes_sealed_bottles() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_batch(pool, "b1", 2500.0).await;
+    sqlx::query("UPDATE batches SET pack_size = 500 WHERE id = 'b1'").execute(pool).await.unwrap();
+    add_bottles(pool, "b1", &[(500.0, 500.0, false); 5]).await;
+
+    edit_quantity(&state, "b1", 1000.0).await;
+    assert_eq!(bottle_state(pool, "b1").await, (2, 0, 1000.0));
+
+    // removed bottles are disposed and journaled, not deleted
+    let disposed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM container_events WHERE batch_id = 'b1' AND event_type = 'disposed'",
+    )
+    .fetch_one(pool).await.unwrap();
+    assert_eq!(disposed, 3);
+
+    // untouched batch: original follows the edit, so it is not "low stock"
+    let (orig, status): (f64, String) =
+        sqlx::query_as("SELECT original_quantity, status FROM batches WHERE id = 'b1'")
+            .fetch_one(pool).await.unwrap();
+    assert_eq!((orig, status.as_str()), (1000.0, "available"));
+
+    edit_quantity(&state, "b1", 2000.0).await;
+    assert_eq!(bottle_state(pool, "b1").await, (4, 0, 2000.0));
+}
+
+#[actix_rt::test]
+async fn editing_quantity_down_keeps_opened_bottle_and_trims_rest() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    // one opened bottle with 300 of 500 left, two sealed 500s
+    add_batch(pool, "b2", 1300.0).await;
+    sqlx::query("UPDATE batches SET pack_size = 500, original_quantity = 1500 WHERE id = 'b2'")
+        .execute(pool).await.unwrap();
+    add_bottles(pool, "b2", &[(300.0, 500.0, true), (500.0, 500.0, false), (500.0, 500.0, false)]).await;
+
+    // 1300 -> 700: one sealed bottle goes, the rest (100) is trimmed from the opened one
+    edit_quantity(&state, "b2", 700.0).await;
+    assert_eq!(bottle_state(pool, "b2").await, (1, 1, 700.0));
+    let opened_left: f64 = sqlx::query_scalar(
+        "SELECT quantity FROM batch_containers WHERE id = 'b2-c1'",
+    ).fetch_one(pool).await.unwrap();
+    assert_eq!(opened_left, 200.0);
+
+    // consumption history is kept: original moves by the same delta
+    let orig: f64 = sqlx::query_scalar("SELECT original_quantity FROM batches WHERE id = 'b2'")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(orig, 900.0);
+}
+
+#[actix_rt::test]
+async fn depleted_report_shows_used_amount() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_batch(pool, "b3", 0.0).await;
+    sqlx::query("UPDATE batches SET original_quantity = 500, status = 'depleted' WHERE id = 'b3'")
+        .execute(pool).await.unwrap();
+    for q in [200.0, 300.0] {
+        sqlx::query(
+            "INSERT INTO usage_logs (id, reagent_id, batch_id, user_id, quantity_used, unit, created_at) \
+             VALUES (?, 'r1', 'b3', 'u-admin', ?, 'g', datetime('now'))",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(q)
+        .execute(pool).await.unwrap();
+    }
+    // a legacy depleted batch with no write-offs on record
+    add_batch(pool, "b4", 0.0).await;
+    sqlx::query("UPDATE batches SET original_quantity = 50, status = 'depleted' WHERE id = 'b4'")
+        .execute(pool).await.unwrap();
+
+    let body: crate::report_handlers::GenerateReportRequest =
+        serde_json::from_value(serde_json::json!({ "preset": "depleted" })).unwrap();
+    let resp = crate::report_handlers::generate_report(
+        state.clone(), web::Json(body), TestRequest::default().to_http_request(),
+    ).await.unwrap();
+    let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = json["data"]["data"].as_array().unwrap();
+    let used = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["used_quantity"].as_f64().unwrap();
+    assert_eq!(used("b3"), 500.0);
+    assert_eq!(used("b4"), 50.0);
+}

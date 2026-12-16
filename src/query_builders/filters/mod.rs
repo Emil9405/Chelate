@@ -478,6 +478,8 @@ impl ReportConfig {
         });
         config
     }
+    /// Fully consumed batches. The remaining quantity is 0 for all of them,
+    /// so the report shows how much was used and when it ran out instead.
     pub fn depleted() -> Self {
         let mut config = Self::new("depleted");
         config.filters.push(ReportFilter {
@@ -485,6 +487,19 @@ impl ReportConfig {
             operator: ComparisonOperator::Eq,
             value: ReportFilterValue::Exact("depleted".to_string()),
         });
+        config.columns = vec![
+            ReportColumn::new("reagent_name", "Reagent"),
+            ReportColumn::new("batch_number", "Batch #"),
+            ReportColumn::new("used_quantity", "Used"),
+            ReportColumn::new("original_quantity", "Initial Qty"),
+            ReportColumn::new("unit", "Unit"),
+            ReportColumn::new("last_used_at", "Last Used"),
+            ReportColumn::new("received_date", "Received On"),
+            ReportColumn::new("expiry_date", "Expiry Date"),
+            ReportColumn::new("supplier", "Supplier"),
+        ];
+        config.sort_by = Some("last_used_at".to_string());
+        config.sort_order = "DESC".to_string();
         config
     }
 
