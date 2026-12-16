@@ -9,6 +9,9 @@ const Select = React.forwardRef(({
   style = {},
   className = '',
   children,
+  // Optional [{ value, label }] list instead of <option> children. Without
+  // this it went to the DOM as an unknown attribute and the list rendered empty.
+  options,
   ...props 
 }, ref) => {
   const sizeStyles = {
@@ -74,7 +77,9 @@ const Select = React.forwardRef(({
       onBlur={handleBlur}
       {...props}
     >
-      {children}
+      {children ?? (options || []).map(o => (
+        <option key={String(o.value)} value={o.value} disabled={o.disabled}>{o.label ?? o.value}</option>
+      ))}
     </select>
   );
 });
