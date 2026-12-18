@@ -564,9 +564,11 @@ pub async fn update_reagent(
         vals.push(Some(vis.clone()));
     }
 
+    // Absent: keep. Empty field ("" or null): clear. Number: must be > 0
     if let Some(mw) = body.molecular_weight {
+        crate::models::reagent::check_molecular_weight(mw).map_err(|e| ApiError::bad_request(&e))?;
         sets.push("molecular_weight = ?");
-        vals.push(Some(mw.to_string()));
+        vals.push(mw.map(|v| v.to_string()));
     }
 
     if sets.is_empty() {

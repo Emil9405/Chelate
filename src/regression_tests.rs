@@ -647,3 +647,38 @@ async fn unsplit_batch_is_in_unplaced_report() {
     assert_eq!(ids, vec!["b6"]);
     assert_eq!(rows[0]["unplaced_count"], 3);
 }
+
+#[actix_rt::test]
+async fn reagent_edit_with_empty_molecular_weight() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_batch(pool, "b9", 1.0).await; // creates reagent r1
+    sqlx::query("UPDATE reagents SET molecular_weight = 58.08 WHERE id = 'r1'").execute(pool).await.unwrap();
+    let mw = || async {
+        sqlx::query_scalar::<_, Option<f64>>("SELECT molecular_weight FROM reagents WHERE id = 'r1'")
+            .fetch_one(pool).await.unwrap()
+    };
+    let edit = |json: serde_json::Value| {
+        let state = state.clone();
+        async move {
+            crate::reagent_handlers::update_reagent(
+                state,
+                web::Path::from("r1".to_string()),
+                web::Json(serde_json::from_value(json).unwrap()),
+                "u-admin".to_string(),
+            ).await
+        }
+    };
+
+    // other fields only: molecular weight kept
+    edit(serde_json::json!({ "description": "solvent" })).await.unwrap();
+    assert_eq!(mw().await, Some(58.08));
+    // field cleared in the form: "" -> NULL, no 400
+    edit(serde_json::json!({ "name": "Acetone", "molecular_weight": "" })).await.unwrap();
+    assert_eq!(mw().await, None);
+    // number as a string from the input
+    edit(serde_json::json!({ "molecular_weight": "58.08" })).await.unwrap();
+    assert_eq!(mw().await, Some(58.08));
+    // still validated
+    assert!(edit(serde_json::json!({ "molecular_weight": -1 })).await.is_err());
+}
