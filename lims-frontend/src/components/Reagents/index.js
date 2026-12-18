@@ -19,6 +19,8 @@ import {
   ViewReagentModal
 } from '../Modals';
 import BatchImportModal from '../BatchImportModal';
+import StickerPrintModal from '../Modals/StickerPrintModal';
+import ToolsMenu from './ToolsMenu';
 
 import {
   SearchIcon,
@@ -28,7 +30,8 @@ import {
   ChevronRightIcon,
   ChevronLeftIcon,
   CloseIcon,
-  FlaskIcon
+  FlaskIcon,
+  PrinterIcon
 } from '../Icons';
 
 const Reagents = ({ user }) => {
@@ -87,6 +90,7 @@ const Reagents = ({ user }) => {
   const [showEditModal, setShowEditModal] = useState(false);
   const [showViewModal, setShowViewModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showStickerPrint, setShowStickerPrint] = useState(false);
   const [selectedReagent, setSelectedReagent] = useState(null);
 
   const [allBatches, setAllBatches] = useState([]);
@@ -205,9 +209,10 @@ const Reagents = ({ user }) => {
           )}
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-          {hasPermission('import_data') && (
-            <Button variant="secondary" onClick={() => setShowImportModal(true)} icon={<UploadIcon size={16} />}>Import</Button>
-          )}
+          <ToolsMenu items={[
+            { key: 'stickers', label: 'Print stickers', hint: 'Any reagents and batches', icon: <PrinterIcon size={16} />, onClick: () => setShowStickerPrint(true) },
+            hasPermission('import_data') && { key: 'import', label: 'Import', hint: 'Reagents and batches from a file', icon: <UploadIcon size={16} />, onClick: () => setShowImportModal(true) },
+          ]} />
           {canEditReagents() && (
               <Button variant="primary" onClick={() => setShowCreateModal(true)} icon={<PlusIcon size={16} />}>Add Reagent</Button>
           )}
@@ -392,6 +397,7 @@ const Reagents = ({ user }) => {
       {showCreateModal && <CreateReagentModal isOpen={showCreateModal} onClose={() => setShowCreateModal(false)} onSave={handleCreateSuccess} />}
       {showEditModal && selectedReagent && <EditReagentModal isOpen={showEditModal} reagent={selectedReagent} onClose={() => { setShowEditModal(false); setSelectedReagent(null); }} onSave={handleEditSuccess} />}
       {showViewModal && selectedReagent && <ViewReagentModal isOpen={showViewModal} onClose={() => { setShowViewModal(false); setSelectedReagent(null); }} reagent={selectedReagent} />}
+      {showStickerPrint && <StickerPrintModal isOpen={showStickerPrint} onClose={() => setShowStickerPrint(false)} />}
       {showImportModal && <BatchImportModal isOpen={showImportModal} onClose={() => setShowImportModal(false)} onImport={handleImport} existingReagents={reagents} existingBatches={allBatches} />}
     </div>
   );

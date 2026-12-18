@@ -34,6 +34,11 @@ import {
   DatabaseIcon
 } from '../Icons';
 
+// Sticker printing moved to Reagents → Tools → Print stickers (any reagents at
+// once). The per-row buttons are switched off, not removed: set to true to
+// bring them back.
+const ROW_STICKER_PRINT = false;
+
 // ==================== HELPERS ====================
 
 const getExpiryStatus = (expiryDate) => {
@@ -321,7 +326,7 @@ const ReagentAccordionItem = ({
       </div>
       <div style={{ display: 'flex', gap: '6px', marginTop: '10px', paddingLeft: '42px', flexWrap: 'wrap' }} onClick={e => e.stopPropagation()}>
         <Button size="small" variant="ghost" onClick={() => onAction('view', reagent)} icon={<EyeIcon size={16} />} style={iconAction}>View</Button>
-        <Button size="small" variant="secondary" onClick={handlePrintClick} icon={<PrinterIcon size={16} />} style={iconAction} title="Print Stickers" aria-label="Print Stickers" />
+        {ROW_STICKER_PRINT && <Button size="small" variant="secondary" onClick={handlePrintClick} icon={<PrinterIcon size={16} />} style={iconAction} title="Print Stickers" aria-label="Print Stickers" />}
         {canEdit && <Button size="small" variant="primary" onClick={() => onAction('edit', reagent)} icon={<EditIcon size={16} />} style={iconAction} title="Edit" aria-label="Edit" />}
         {canDelete && <Button size="small" variant="danger" onClick={() => onAction('delete', reagent)} icon={<TrashIcon size={16} />} style={iconAction} title="Delete" aria-label="Delete" />}
       </div>
@@ -380,7 +385,7 @@ const ReagentAccordionItem = ({
 
         <div style={accordionStyles.actionsColumn} onClick={e => e.stopPropagation()}>
           <Button size="small" variant="ghost" onClick={() => onAction('view', reagent)} icon={<EyeIcon size={14} />}>View</Button>
-          <Button size="small" variant="secondary" onClick={handlePrintClick} icon={<PrinterIcon size={14} />} title="Print Stickers">Print</Button>
+          {ROW_STICKER_PRINT && <Button size="small" variant="secondary" onClick={handlePrintClick} icon={<PrinterIcon size={14} />} title="Print Stickers">Print</Button>}
           {canEdit && <Button size="small" variant="primary" onClick={() => onAction('edit', reagent)} icon={<EditIcon size={14} />}>Edit</Button>}
           {canDelete && <Button size="small" variant="danger" onClick={() => onAction('delete', reagent)} icon={<TrashIcon size={14} />}>Delete</Button>}
         </div>
@@ -395,7 +400,7 @@ const ReagentAccordionItem = ({
               <DatabaseIcon size={16} color="#3182ce" /> Batches ({logic.batches.length})
             </span>
             <div style={{ display: 'flex', gap: '8px' }}>
-              {logic.batches.length > 0 && (
+              {ROW_STICKER_PRINT && logic.batches.length > 0 && (
                 <Button size="small" variant="secondary" onClick={() => logic.setShowPrintModal(true)} icon={<PrinterIcon size={14} />}>Print All</Button>
               )}
               <Button size="small" variant="primary" onClick={() => logic.setShowCreateBatch(true)} icon={<PlusIcon size={14} />}>Add Batch</Button>
