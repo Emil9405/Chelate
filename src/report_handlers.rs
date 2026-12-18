@@ -297,8 +297,14 @@ const BASE_REPORT_QUERY: &str = r#"
             COUNT(DISTINCT bc.id) as container_count,
             SUM(CASE WHEN bc.is_opened = 1 THEN 1 ELSE 0 END) as opened_count,
             SUM(CASE WHEN bp.id IS NOT NULL THEN 1 ELSE 0 END) as placed_count,
-            GROUP_CONCAT(DISTINCT rm.name || ' → ' || sz.name || ' → ' || sp.name) as location_summary,
-            GROUP_CONCAT(DISTINCT rm.name) as room_names
+            -- bottles still in use, and how many of those have no shelf
+            SUM(CASE WHEN bc.status != 'empty' THEN 1 ELSE 0 END) as active_count,
+            SUM(CASE WHEN bc.status != 'empty' AND bp.id IS NULL THEN 1 ELSE 0 END) as active_unplaced,
+            -- emptied bottles may still have a placement row: they don't
+            -- put the batch in that room any more (NULLs are skipped)
+            GROUP_CONCAT(DISTINCT CASE WHEN bc.status != 'empty'
+                THEN rm.name || ' → ' || sz.name || ' → ' || sp.name END) as location_summary,
+            GROUP_CONCAT(DISTINCT CASE WHEN bc.status != 'empty' THEN rm.name END) as room_names
         FROM batch_containers bc
         LEFT JOIN batch_placements bp ON bp.container_id = bc.id
         LEFT JOIN storage_positions sp ON bp.position_id = sp.id
@@ -328,7 +334,20 @@ const BASE_REPORT_QUERY: &str = r#"
             COALESCE(cs.container_count, 0) as container_count,
             COALESCE(cs.opened_count, 0) as opened_count,
             COALESCE(cs.placed_count, 0) as placed_count,
-            COALESCE(cs.container_count, 0) - COALESCE(cs.placed_count, 0) as unplaced_count,
+            -- Bottles that still need a shelf. A batch never split into bottles
+            -- is not on any shelf at all: it counts as its number of packs
+            -- (1 without a pack size), so it shows up in the Unplaced report.
+            CASE
+                WHEN cs.batch_id IS NULL THEN
+                    CASE WHEN b.quantity > 0 AND b.status != 'depleted' THEN
+                        CASE WHEN b.pack_size > 0 THEN
+                            MAX(1, CAST(b.quantity / b.pack_size AS INTEGER)
+                                 + CASE WHEN b.quantity - CAST(b.quantity / b.pack_size AS INTEGER) * b.pack_size > 1e-9
+                                        THEN 1 ELSE 0 END)
+                        ELSE 1 END
+                    ELSE 0 END
+                ELSE COALESCE(cs.active_unplaced, 0)
+            END as unplaced_count,
             cs.location_summary,
             cs.room_names,
             CAST(ROUND(CASE WHEN COALESCE(us.used_sum, 0) > 0 THEN us.used_sum

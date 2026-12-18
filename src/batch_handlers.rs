@@ -318,7 +318,7 @@ pub async fn get_all_batches(
             JOIN storage_positions sp ON sp.id = bp.position_id
             JOIN storage_zones sz ON sz.id = sp.zone_id
             JOIN rooms r ON r.id = sz.room_id
-            WHERE bc.batch_id IN ({}) AND bc.status != 'disposed'
+            WHERE bc.batch_id IN ({}) AND bc.status NOT IN ('disposed', 'empty')
             GROUP BY bc.batch_id"#,
             placeholders
         );
@@ -1284,7 +1284,7 @@ pub async fn get_batches_for_reagent(
             JOIN storage_positions sp ON sp.id = bp.position_id
             JOIN storage_zones sz ON sz.id = sp.zone_id
             JOIN rooms r ON r.id = sz.room_id
-            WHERE bc.batch_id IN ({}) AND bc.status != 'disposed'
+            WHERE bc.batch_id IN ({}) AND bc.status NOT IN ('disposed', 'empty')
             GROUP BY bc.batch_id"#,
             placeholders
         );
