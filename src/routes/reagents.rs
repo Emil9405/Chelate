@@ -55,7 +55,7 @@ async fn update_reagent_protected(
         reagent_name = old.0.clone();
         if let Some(ref new_val) = update_data.name { cs.add("name", &old.0, new_val); }
         if let Some(ref new_val) = update_data.formula { cs.add_opt("formula", &old.1, &Some(new_val.clone())); }
-        if let Some(new_val) = update_data.molecular_weight { cs.add_opt_f64("molecular_weight", old.2, Some(new_val)); }
+        if let Some(new_val) = update_data.molecular_weight { cs.add_opt_f64("molecular_weight", old.2, new_val); }
         if let Some(ref new_val) = update_data.physical_state { cs.add_opt("physical_state", &old.3, &Some(new_val.clone())); }
         if let Some(ref new_val) = update_data.cas_number { cs.add_opt("cas_number", &old.4, &Some(new_val.clone())); }
         if let Some(ref new_val) = update_data.manufacturer { cs.add_opt("manufacturer", &old.5, &Some(new_val.clone())); }

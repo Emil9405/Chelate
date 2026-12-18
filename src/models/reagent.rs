@@ -37,6 +37,44 @@ pub struct Reagent {
 
 }
 
+/// Molecular weight as forms send it: a number, a numeric string ("58.44"),
+/// or "" / null for an empty field. A plain f64 field rejected "" with
+/// "invalid type: string \"\", expected f64", so saving a reagent with the
+/// field left empty failed with 400.
+mod mw_input {
+    use serde::{de::Error, Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw { Num(f64), Str(String) }
+
+    pub fn parse<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Option::<Raw>::deserialize(d)? {
+            None => Ok(None),
+            Some(Raw::Num(n)) => Ok(Some(n)),
+            Some(Raw::Str(s)) => {
+                let t = s.trim().replace(',', ".");
+                if t.is_empty() { return Ok(None); }
+                t.parse::<f64>().map(Some)
+                    .map_err(|_| D::Error::custom(format!("molecular_weight: '{}' is not a number", s)))
+            }
+        }
+    }
+
+    /// Update form: field absent -> None (keep), "" / null -> Some(None) (clear),
+    /// number -> Some(Some(n))
+    pub fn parse_update<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+        parse(d).map(Some)
+    }
+}
+
+pub(crate) fn check_molecular_weight(mw: Option<f64>) -> Result<(), String> {
+    match mw {
+        Some(v) if !(v.is_finite() && v > 0.0) => Err("Molecular weight must be positive (>0)".to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn default_visibility() -> String {
     "public".to_string()
 }
@@ -56,6 +94,7 @@ pub struct CreateReagentRequest {
     pub manufacturer: Option<String>,
 
     #[validate(range(min = 0.0001, message = "Molecular weight must be positive (>0)"))]
+    #[serde(default, deserialize_with = "mw_input::parse")]
     pub molecular_weight: Option<f64>,
 
     #[validate(length(max = 50, message = "Physical state cannot exceed 50 characters"))]
@@ -91,8 +130,9 @@ pub struct UpdateReagentRequest {
     #[validate(length(max = 255, message = "Manufacturer cannot exceed 255 characters"))]
     pub manufacturer: Option<String>,
 
-    #[validate(range(min = 0.0001, message = "Molecular weight must be positive (>0)"))]
-    pub molecular_weight: Option<f64>,
+    /// None = keep, Some(None) = clear, Some(Some(v)) = set; checked in the handler
+    #[serde(default, deserialize_with = "mw_input::parse_update")]
+    pub molecular_weight: Option<Option<f64>>,
 
     #[validate(length(max = 50, message = "Physical state cannot exceed 50 characters"))]
     pub physical_state: Option<String>,
@@ -279,5 +319,32 @@ mod tests {
         assert_eq!(smart_format_quantity(-1.0, "g"), "0 g");
         // Неизвестная единица — pass-through
         assert_eq!(smart_format_quantity(5.0, "pcs"), "5 pcs");
+    }
+}
+
+#[cfg(test)]
+mod mw_tests {
+    use super::*;
+
+    fn upd(json: &str) -> Option<Option<f64>> {
+        serde_json::from_str::<UpdateReagentRequest>(json).unwrap().molecular_weight
+    }
+    fn create(json: &str) -> Option<f64> {
+        serde_json::from_str::<CreateReagentRequest>(json).unwrap().molecular_weight
+    }
+
+    #[test]
+    fn empty_molecular_weight_is_accepted() {
+        // the request from the bug report
+        assert_eq!(upd(r#"{"name":"Pumice stone","molecular_weight":"","formula":"N/A"}"#), Some(None));
+        assert_eq!(upd(r#"{"molecular_weight":null}"#), Some(None));
+        assert_eq!(upd(r#"{"name":"x"}"#), None);
+        assert_eq!(upd(r#"{"molecular_weight":58.44}"#), Some(Some(58.44)));
+        assert_eq!(upd(r#"{"molecular_weight":" 58,44 "}"#), Some(Some(58.44)));
+        assert!(serde_json::from_str::<UpdateReagentRequest>(r#"{"molecular_weight":"abc"}"#).is_err());
+
+        assert_eq!(create(r#"{"name":"x","molecular_weight":""}"#), None);
+        assert_eq!(create(r#"{"name":"x"}"#), None);
+        assert_eq!(create(r#"{"name":"x","molecular_weight":"18.015"}"#), Some(18.015));
     }
 }
