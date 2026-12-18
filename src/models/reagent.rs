@@ -46,17 +46,19 @@ mod mw_input {
 
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Raw { Num(f64), Str(String) }
+    enum Raw { Num(f64), Str(String), Other(serde::de::IgnoredAny) }
 
     pub fn parse<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
         match Option::<Raw>::deserialize(d)? {
             None => Ok(None),
             Some(Raw::Num(n)) => Ok(Some(n)),
+            Some(Raw::Other(_)) => Err(D::Error::custom("molecular_weight must be a number")),
             Some(Raw::Str(s)) => {
                 let t = s.trim().replace(',', ".");
                 if t.is_empty() { return Ok(None); }
+                // The input is not echoed back: the message only says what is expected
                 t.parse::<f64>().map(Some)
-                    .map_err(|_| D::Error::custom(format!("molecular_weight: '{}' is not a number", s)))
+                    .map_err(|_| D::Error::custom("molecular_weight must be a number"))
             }
         }
     }
@@ -70,7 +72,8 @@ mod mw_input {
 
 pub(crate) fn check_molecular_weight(mw: Option<f64>) -> Result<(), String> {
     match mw {
-        Some(v) if !(v.is_finite() && v > 0.0) => Err("Molecular weight must be positive (>0)".to_string()),
+        Some(v) if !v.is_finite() => Err("Molecular weight must be a finite number".to_string()),
+        Some(v) if v <= 0.0 => Err("Molecular weight must be positive (>0)".to_string()),
         _ => Ok(()),
     }
 }
@@ -341,7 +344,18 @@ mod mw_tests {
         assert_eq!(upd(r#"{"name":"x"}"#), None);
         assert_eq!(upd(r#"{"molecular_weight":58.44}"#), Some(Some(58.44)));
         assert_eq!(upd(r#"{"molecular_weight":" 58,44 "}"#), Some(Some(58.44)));
-        assert!(serde_json::from_str::<UpdateReagentRequest>(r#"{"molecular_weight":"abc"}"#).is_err());
+        let err = serde_json::from_str::<UpdateReagentRequest>(r#"{"molecular_weight":"1; DROP TABLE x"}"#)
+            .unwrap_err().to_string();
+        assert!(err.contains("must be a number") && !err.contains("DROP"), "{err}");
+
+        for bad in [r#"{"molecular_weight":{"$gt":0}}"#, r#"{"molecular_weight":[1]}"#, r#"{"molecular_weight":true}"#] {
+            let err = serde_json::from_str::<UpdateReagentRequest>(bad).unwrap_err().to_string();
+            assert!(err.contains("must be a number"), "{err}");
+        }
+        assert!(check_molecular_weight(Some(f64::INFINITY)).unwrap_err().contains("finite"));
+        assert!(check_molecular_weight(Some(f64::NAN)).unwrap_err().contains("finite"));
+        assert!(check_molecular_weight(Some(-1.0)).unwrap_err().contains("positive"));
+        assert!(check_molecular_weight(Some(58.08)).is_ok() && check_molecular_weight(None).is_ok());
 
         assert_eq!(create(r#"{"name":"x","molecular_weight":""}"#), None);
         assert_eq!(create(r#"{"name":"x"}"#), None);
