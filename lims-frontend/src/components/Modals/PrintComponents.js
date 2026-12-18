@@ -96,6 +96,10 @@ const generateLabelHTML = (reagent, batch) => {
     </div>`;
 };
 
+/** Stickers per A4 sheet in the 'sheet' layout */
+export const SHEET = { cols: 2, rows: 4, gapX: 4, gapY: 3 };
+export const STICKERS_PER_SHEET = SHEET.cols * SHEET.rows;
+
 const STICKER_CSS = `
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: #fff; }
@@ -125,50 +129,84 @@ const STICKER_CSS = `
   .hazard .stripe { background: repeating-linear-gradient(-45deg, #f6e05e 0 2.5mm, #1a202c 2.5mm 5mm); }
   .page { padding: 5mm; break-after: page; page-break-after: always; }
   .page:last-child { break-after: auto; page-break-after: auto; }
+  /* A4 sheet: a fixed 2 x 4 grid, centred on the page and filled from the top,
+     so every cell sits at the same place whether the sheet is full or not */
+  .sheet { width: 210mm; height: 297mm; display: grid; justify-content: center; align-content: start;
+    padding-top: ${((297 - (SHEET.rows * STICKER_H + (SHEET.rows - 1) * SHEET.gapY)) / 2).toFixed(2)}mm;
+    grid-template-columns: repeat(${SHEET.cols}, ${STICKER_W}mm); grid-auto-rows: ${STICKER_H}mm;
+    column-gap: ${SHEET.gapX}mm; row-gap: ${SHEET.gapY}mm; break-after: page; page-break-after: always; overflow: hidden; }
+  .sheet:last-child { break-after: auto; page-break-after: auto; }
   @page { size: auto; margin: 0; }  /* no page margin: the browser prints no URL / title header */
+  @page sheet { size: A4 portrait; margin: 0; }
+  .sheet { page: sheet; }
+  @media screen { body.sheets { background: #e2e8f0; } .sheet { margin: 6mm auto; background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.2); } }
 `;
 
-/** Full HTML document; one sticker per page when printed */
-const buildStickerDocument = (reagent, batchList, { copies = 1, autoPrint = false, preview = false } = {}) => {
-  const pages = [];
-  for (const batch of batchList) {
-    for (let i = 0; i < copies; i++) pages.push(`<div class="page">${generateLabelHTML(reagent, batch)}</div>`);
+
+/**
+ * Full HTML document for any set of stickers.
+ * items: [{ reagent, batch }] (batch may be null: a reagent without batches)
+ * layout: 'single' = one sticker per page (label printer),
+ *         'sheet'  = A4 sheets of 2 x 4 (plain printer, cut by hand)
+ */
+export const buildStickersDocument = (items, { copies = 1, layout = 'single', autoPrint = false, preview = false, title = 'Stickers' } = {}) => {
+  const stickers = [];
+  for (const { reagent, batch } of items) {
+    for (let i = 0; i < copies; i++) stickers.push(generateLabelHTML(reagent, batch));
+  }
+  let body;
+  if (layout === 'sheet') {
+    const pages = [];
+    for (let i = 0; i < Math.max(stickers.length, 1); i += STICKERS_PER_SHEET) {
+      pages.push(`<div class="sheet">${stickers.slice(i, i + STICKERS_PER_SHEET).join('')}</div>`);
+    }
+    body = pages.join('');
+  } else {
+    body = stickers.map(st => `<div class="page">${st}</div>`).join('');
   }
   const printScript = autoPrint
     ? `<script>window.addEventListener('load', function () { setTimeout(function () { window.focus(); window.print(); }, 200); });</script>`
     : '';
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(reagent?.name || 'Sticker')}</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
     <style>${STICKER_CSS}${preview ? ' .page { padding: 0; }' : ''}</style></head>
-    <body>${pages.join('')}${printScript}</body></html>`;
+    <body class="${layout === 'sheet' ? 'sheets' : ''}">${body}${printScript}</body></html>`;
 };
 
+const buildStickerDocument = (reagent, batchList, opts = {}) =>
+  buildStickersDocument(batchList.map(batch => ({ reagent, batch })), { title: reagent?.name || 'Sticker', ...opts });
+
 /** Opens the stickers in their own window and prints them */
-const printStickers = (reagent, batchList, copies = 1) => {
-  if (!reagent || !batchList.length) return;
+export const printStickerItems = (items, { copies = 1, layout = 'single', title } = {}) => {
+  if (!items.length) return;
   const w = window.open('', '_blank');
   if (!w) {
     alert('The browser blocked the print window. Allow pop-ups for this site and try again.');
     return;
   }
   w.document.open();
-  w.document.write(buildStickerDocument(reagent, batchList, { copies, autoPrint: true }));
+  w.document.write(buildStickersDocument(items, { copies, layout, autoPrint: true, title }));
   w.document.close();
 };
+
+const printStickers = (reagent, batchList, copies = 1) => {
+  if (!reagent || !batchList.length) return;
+  printStickerItems(batchList.map(batch => ({ reagent, batch })), { copies, title: reagent.name });
+};
+
+/** Sticker size in screen px (1 mm = 96/25.4 px), for previews */
+export const STICKER_PX = { w: Math.ceil(STICKER_W * 96 / 25.4) + 2, h: Math.ceil(STICKER_H * 96 / 25.4) + 2 };
 
 /**
  * Sticker preview: the exact HTML that is printed, in an iframe so the app's
  * own styles can't change it. 1 mm = 96/25.4 px.
  */
-export const ReagentLabel = ({ reagent, batch }) => {
-  const px = (mm) => Math.ceil(mm * 96 / 25.4);
-  return (
-    <iframe
-      title="Sticker preview"
-      srcDoc={buildStickerDocument(reagent, [batch], { preview: true })}
-      style={{ width: `${px(STICKER_W) + 2}px`, height: `${px(STICKER_H) + 2}px`, border: 0, display: 'block', background: '#fff' }}
-    />
-  );
-};
+export const ReagentLabel = ({ reagent, batch }) => (
+  <iframe
+    title="Sticker preview"
+    srcDoc={buildStickerDocument(reagent, [batch], { preview: true })}
+    style={{ width: `${STICKER_PX.w}px`, height: `${STICKER_PX.h}px`, border: 0, display: 'block', background: '#fff' }}
+  />
+);
 
 /**
  * Print Sticker Modal Component
