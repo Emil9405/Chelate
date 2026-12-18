@@ -561,3 +561,89 @@ async fn depleted_report_shows_used_amount() {
     assert_eq!(used("b3"), 500.0);
     assert_eq!(used("b4"), 50.0);
 }
+
+// ==================== EMPTY BOTTLES / UNSPLIT BATCHES ====================
+
+/// Two rooms, one cabinet and one shelf in each
+async fn add_two_rooms(pool: &SqlitePool) {
+    for (room, zone, pos) in [("Lab A", "za", "pa"), ("Lab B", "zb", "pb")] {
+        let rid = format!("room-{}", zone);
+        sqlx::query("INSERT INTO rooms (id, name, created_at, updated_at) VALUES (?, ?, datetime('now'), datetime('now'))")
+            .bind(&rid).bind(room).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO storage_zones (id, room_id, name, created_at, updated_at) VALUES (?, ?, 'Cabinet', datetime('now'), datetime('now'))")
+            .bind(zone).bind(&rid).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO storage_positions (id, zone_id, name, created_at, updated_at) VALUES (?, ?, 'Shelf', datetime('now'), datetime('now'))")
+            .bind(pos).bind(zone).execute(pool).await.unwrap();
+    }
+}
+
+async fn place(pool: &SqlitePool, container_id: &str, position_id: &str) {
+    sqlx::query("INSERT INTO batch_placements (id, container_id, position_id, placed_at) VALUES (?, ?, ?, datetime('now'))")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(container_id).bind(position_id)
+        .execute(pool).await.unwrap();
+}
+
+#[actix_rt::test]
+async fn emptied_bottle_does_not_keep_its_room() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_two_rooms(pool).await;
+    add_batch(pool, "b5", 500.0).await;
+    // bottle 1 used up in Lab A (still has its placement row), bottle 2 full in Lab B
+    add_bottles(pool, "b5", &[(0.0, 500.0, true), (500.0, 500.0, false)]).await;
+    place(pool, "b5-c1", "pa").await;
+    place(pool, "b5-c2", "pb").await;
+
+    // accordion: reagent batches API
+    let resp = crate::batch_handlers::get_batches_for_reagent(
+        state.clone(),
+        web::Path::from("r1".to_string()),
+        web::Query(serde_json::from_value(serde_json::json!({})).unwrap()),
+    ).await.unwrap();
+    let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let loc = json["data"]["data"][0]["location_summary"].as_str().unwrap_or("").to_string();
+    assert!(loc.contains("Lab B"), "{loc}");
+    assert!(!loc.contains("Lab A"), "{loc}");
+
+    // reports: Rooms column
+    let body: crate::report_handlers::GenerateReportRequest =
+        serde_json::from_value(serde_json::json!({ "preset": "all" })).unwrap();
+    let resp = crate::report_handlers::generate_report(
+        state.clone(), web::Json(body), TestRequest::default().to_http_request(),
+    ).await.unwrap();
+    let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let row = json["data"]["data"].as_array().unwrap().iter().find(|r| r["id"] == "b5").unwrap().clone();
+    assert_eq!(row["room_names"], "Lab B");
+}
+
+#[actix_rt::test]
+async fn unsplit_batch_is_in_unplaced_report() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_two_rooms(pool).await;
+    // never split: 1200 g in 500 g packs -> 3 bottles to place
+    add_batch(pool, "b6", 1200.0).await;
+    sqlx::query("UPDATE batches SET pack_size = 500 WHERE id = 'b6'").execute(pool).await.unwrap();
+    // split and fully placed: must not show up
+    add_batch(pool, "b7", 500.0).await;
+    add_bottles(pool, "b7", &[(500.0, 500.0, false)]).await;
+    place(pool, "b7-c1", "pa").await;
+    // split, one empty bottle without a shelf: nothing left to place
+    add_batch(pool, "b8", 0.0).await;
+    sqlx::query("UPDATE batches SET status = 'depleted', original_quantity = 100 WHERE id = 'b8'").execute(pool).await.unwrap();
+    add_bottles(pool, "b8", &[(0.0, 100.0, true)]).await;
+
+    let body: crate::report_handlers::GenerateReportRequest =
+        serde_json::from_value(serde_json::json!({ "preset": "unplaced" })).unwrap();
+    let resp = crate::report_handlers::generate_report(
+        state.clone(), web::Json(body), TestRequest::default().to_http_request(),
+    ).await.unwrap();
+    let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = json["data"]["data"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["b6"]);
+    assert_eq!(rows[0]["unplaced_count"], 3);
+}

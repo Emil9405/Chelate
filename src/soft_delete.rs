@@ -779,7 +779,7 @@ pub async fn count_active_placements_by_position(
            JOIN batch_containers bc ON bp.container_id = bc.id
            JOIN batches b ON bc.batch_id = b.id
            WHERE b.deleted_at IS NULL
-             AND bc.status != 'disposed'
+             AND bc.status NOT IN ('disposed', 'empty')
              AND b.status != 'depleted'
            GROUP BY bp.position_id"#
     ).fetch_all(pool).await?;

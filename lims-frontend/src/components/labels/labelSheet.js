@@ -30,7 +30,7 @@ export const LAYOUTS = {
     hint: '21 per sheet — large bottles, with GHS pictograms',
     cols: 3, rows: 7, w: 63.5, h: 38.1,
     left: 7.2, top: 15.15, gapX: 2.54, gapY: 0,
-    pad: 2, code: 21, nameSize: 9, textSize: 7, monoSize: 6.5, nameLines: 2, ghs: 4,
+    pad: 2, code: 21, nameSize: 9, textSize: 7, monoSize: 6.5, nameLines: 2, ghs: 1,  // ghs > 0: show all pictograms
   },
 };
 
@@ -118,29 +118,52 @@ const locationHtml = (l, svg) => {
     </div>`;
 };
 
+// Width of the text column next to the code, mm
+const textWidthMm = (layout) => layout.w - 3 * layout.pad - layout.code;
+
+// Long names get a smaller font so more of them fits in the allowed lines
+// (Arial averages ~0.55 em per glyph; 1 pt = 0.3528 mm). Never below 80 %.
+const nameFontPt = (name, layout) => {
+  const perLine = textWidthMm(layout) / (0.55 * layout.nameSize * 0.3528);
+  const capacity = perLine * layout.nameLines;
+  const len = String(name || '').length;
+  if (len <= capacity) return layout.nameSize;
+  return Math.max(layout.nameSize * 0.8, layout.nameSize * capacity / len);
+};
+
 const labelHtml = (label, svg, layout, assetBase) => {
   if (isLocationLabel(label)) return locationHtml(label, svg);
   const r = label;
   const lines = [];
   if (layout.id !== 'small') {
     const casFormula = [r.cas_number && `CAS ${r.cas_number}`, r.formula].filter(Boolean).join(' · ');
-    if (casFormula) lines.push(casFormula);
+    if (casFormula) lines.push(escapeHtml(casFormula));
   }
-  lines.push(`${r.batch_number} · #${r.sequence_number}/${r.batch_container_count}`);
+  // A long batch number is cut, the bottle number "#2/8" never is: it is
+  // what tells bottles of one batch apart
+  lines.push(`<span class="cut">${escapeHtml(r.batch_number)}</span>`
+    + `<span class="keep">&nbsp;· #${escapeHtml(r.sequence_number)}/${escapeHtml(r.batch_container_count)}</span>`);
   const qty = `${fmtQty(r.original_quantity)} ${r.unit}`;
   const exp = fmtDate(r.expiry_date);
-  lines.push(layout.id === 'small' ? (exp ? `Exp ${exp}` : qty) : [qty, exp && `Exp ${exp}`].filter(Boolean).join(' · '));
-  if (layout.id === 'large' && r.storage_conditions) lines.push(r.storage_conditions);
+  lines.push(escapeHtml(layout.id === 'small' ? (exp ? `Exp ${exp}` : qty) : [qty, exp && `Exp ${exp}`].filter(Boolean).join(' · ')));
+  if (layout.id === 'large' && r.storage_conditions) lines.push(escapeHtml(r.storage_conditions));
 
-  const ghs = layout.ghs > 0 ? ghsCodes(r.hazard_pictograms).slice(0, layout.ghs) : [];
+  // Every pictogram the reagent has, shrunk to fit one row: dropping a
+  // hazard from a label silently is worse than smaller symbols
+  const ghs = layout.ghs > 0 ? ghsCodes(r.hazard_pictograms) : [];
+  const gap = 0.8;
+  const ghsMm = ghs.length
+    ? Math.min(7, (textWidthMm(layout) - gap * (ghs.length - 1)) / ghs.length)
+    : 0;
   const ghsHtml = ghs.length
-    ? `<div class="ghs">${ghs.map(c => `<img src="${assetBase}/assets/ghs/${c}.svg" alt="${c}">`).join('')}</div>`
+    ? `<div class="ghs">${ghs.map(c => `<img src="${assetBase}/assets/ghs/${c}.svg" alt="${c}" style="width:${ghsMm.toFixed(2)}mm;height:${ghsMm.toFixed(2)}mm">`).join('')}</div>`
     : '';
 
+  const namePt = nameFontPt(r.reagent_name, layout);
   return `<div class="code">${svg}</div>
     <div class="text">
-      <div class="name">${escapeHtml(r.reagent_name)}</div>
-      ${lines.map(l => `<div class="line">${escapeHtml(l)}</div>`).join('')}
+      <div class="name"${namePt < layout.nameSize ? ` style="font-size:${namePt.toFixed(2)}pt"` : ''}>${escapeHtml(r.reagent_name)}</div>
+      ${lines.map(l => `<div class="line${l.includes('class="cut"') ? ' split' : ''}">${l}</div>`).join('')}
       ${ghsHtml}
       <div class="short">${escapeHtml(r.short_code)}</div>
     </div>`;
@@ -161,13 +184,16 @@ const sheetCss = (layout, cutGuides) => `
   .code { flex: 0 0 ${layout.code}mm; width: ${layout.code}mm; height: ${layout.code}mm; }
   .text { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center;
     gap: 0.3mm; line-height: 1.12; }
-  .name { font-weight: 700; font-size: ${layout.nameSize}pt; overflow-wrap: anywhere;
+  .name { font-weight: 700; font-size: ${layout.nameSize}pt; overflow-wrap: anywhere; word-break: break-word;
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: ${layout.nameLines};
     overflow: hidden; }
   .line { font-size: ${layout.textSize}pt; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .line.split { display: flex; }
+  .cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .keep { flex: 0 0 auto; }
   .short { font-family: "Courier New", monospace; font-size: ${layout.monoSize}pt; letter-spacing: 0.2mm; }
   .ghs { display: flex; gap: 0.8mm; margin: 0.4mm 0; }
-  .ghs img { width: 7mm; height: 7mm; }
+  .ghs img { width: 7mm; height: 7mm; flex: 0 0 auto; }
   .bar { position: absolute; left: 0; top: 0; bottom: 0; width: 1.8mm; }
   .kind { font-size: ${Math.max(5.5, layout.textSize - 1.5)}pt; letter-spacing: 0.35mm; font-weight: 700; color: #4a5568; }
   @media screen {
