@@ -52,6 +52,16 @@ const ghsLayout = (n) => {
   return best;
 };
 
+/**
+ * Formula font (pt) so the whole formula fits one line of the left column
+ * (~47 mm on a 95 mm sheet sticker, 44 mm budgeted; Courier is 0.6 em per character,
+ * 1 pt = 0.3528 mm): 17 pt down to 9 pt, cut with "…" only below that.
+ */
+const formulaFontPt = (formula) => {
+  const len = String(formula || '').length;
+  return Math.min(17, Math.max(9, 44 / (0.6 * 0.3528 * Math.max(len, 1))));
+};
+
 /** Name font (pt): long names shrink instead of being cut */
 const nameFontPt = (name) => {
   const len = String(name || '').length;
@@ -81,7 +91,7 @@ const generateLabelHTML = (reagent, batch) => {
       <div class="body">
         <div class="left">
           <div class="cap">Formula:</div>
-          <div class="formula">${escapeHtml(reagent.formula || '—')}</div>
+          <div class="formula" style="font-size:${formulaFontPt(reagent.formula || '—').toFixed(1)}pt">${escapeHtml(reagent.formula || '—')}</div>
           <div class="storage"><div class="cap up">Storage:</div>${escapeHtml(reagent.storage_conditions || 'Ambient')}</div>
         </div>
         <div class="right">
@@ -97,8 +107,14 @@ const generateLabelHTML = (reagent, batch) => {
 };
 
 /** Stickers per A4 sheet in the 'sheet' layout */
-export const SHEET = { cols: 2, rows: 4, gapX: 4, gapY: 3 };
+// margin = blank band kept along the left/right edges of the paper. Office
+// printers can't print the outer ~4-5 mm; with 2 x 100 mm stickers only 3 mm
+// were left and the outer sticker borders were cut off on paper (the screen
+// preview has no such limit, so it looked fine there). Stickers on a sheet
+// are therefore a little narrower than on a label printer: 95 mm.
+export const SHEET = { cols: 2, rows: 4, gapX: 4, gapY: 3, margin: 8 };
 export const STICKERS_PER_SHEET = SHEET.cols * SHEET.rows;
+const SHEET_STICKER_W = (210 - 2 * SHEET.margin - (SHEET.cols - 1) * SHEET.gapX) / SHEET.cols;
 
 const STICKER_CSS = `
   * { box-sizing: border-box; }
@@ -133,9 +149,10 @@ const STICKER_CSS = `
      so every cell sits at the same place whether the sheet is full or not */
   .sheet { width: 210mm; height: 297mm; display: grid; justify-content: center; align-content: start;
     padding-top: ${((297 - (SHEET.rows * STICKER_H + (SHEET.rows - 1) * SHEET.gapY)) / 2).toFixed(2)}mm;
-    grid-template-columns: repeat(${SHEET.cols}, ${STICKER_W}mm); grid-auto-rows: ${STICKER_H}mm;
+    grid-template-columns: repeat(${SHEET.cols}, ${SHEET_STICKER_W}mm); grid-auto-rows: ${STICKER_H}mm;
     column-gap: ${SHEET.gapX}mm; row-gap: ${SHEET.gapY}mm; break-after: page; page-break-after: always; overflow: hidden; }
   .sheet:last-child { break-after: auto; page-break-after: auto; }
+  .sheet .sticker { width: ${SHEET_STICKER_W}mm; }
   @page { size: auto; margin: 0; }  /* no page margin: the browser prints no URL / title header */
   @page sheet { size: A4 portrait; margin: 0; }
   .sheet { page: sheet; }
