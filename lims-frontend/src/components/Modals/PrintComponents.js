@@ -151,8 +151,10 @@ const STICKER_CSS = `
  */
 export const buildStickersDocument = (items, { copies = 1, layout = 'single', autoPrint = false, preview = false, title = 'Stickers' } = {}) => {
   const stickers = [];
-  for (const { reagent, batch } of items) {
-    for (let i = 0; i < copies; i++) stickers.push(generateLabelHTML(reagent, batch));
+  // item.count (stickers for this batch) wins over the common `copies`
+  for (const { reagent, batch, count } of items) {
+    const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : copies;
+    for (let i = 0; i < n; i++) stickers.push(generateLabelHTML(reagent, batch));
   }
   let body;
   if (layout === 'sheet') {
