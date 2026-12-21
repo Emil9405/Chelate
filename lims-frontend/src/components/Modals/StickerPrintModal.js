@@ -35,6 +35,34 @@ const smallBtn = (primary) => ({
 });
 
 const asList = (data) => (Array.isArray(data) ? data : (data?.data || []));
+const MAX_PER_BATCH = 99;
+
+/** Bottles of a batch: split bottles in use, else packs, else 1 */
+const bottleCount = (b) => {
+  const n = Number(b.container_count) > 0 ? Number(b.container_count) : Number(b.pack_count);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_PER_BATCH) : 1;
+};
+const clampCount = (v) => Math.min(MAX_PER_BATCH, Math.max(1, parseInt(v, 10) || 1));
+
+/** − n + : stickers for one batch */
+const CountStepper = ({ value, onChange, name }) => {
+  const btn = {
+    width: '26px', height: '26px', border: '1px solid #e2e8f0', background: 'white', borderRadius: '6px',
+    cursor: 'pointer', color: '#4a5568', fontSize: '15px', lineHeight: 1, padding: 0, flexShrink: 0,
+  };
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+      <button type="button" style={btn} onClick={() => onChange(clampCount(value - 1))} disabled={value <= 1}
+        aria-label={`Fewer stickers for ${name}`}>−</button>
+      <input type="number" min="1" max={MAX_PER_BATCH} value={value}
+        onChange={e => onChange(clampCount(e.target.value))}
+        aria-label={`Stickers for ${name}`}
+        style={{ width: '40px', height: '26px', textAlign: 'center', border: '1px solid #e2e8f0', borderRadius: '6px', padding: 0, fontSize: '0.8rem' }} />
+      <button type="button" style={btn} onClick={() => onChange(clampCount(value + 1))} disabled={value >= MAX_PER_BATCH}
+        aria-label={`More stickers for ${name}`}>+</button>
+    </span>
+  );
+};
 const fmtDate = (v) => (v ? new Date(v).toLocaleDateString('ru-RU') : '');
 
 /** Preview iframe scaled to a box width (the document is drawn at 96 dpi) */
@@ -60,9 +88,9 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
   const [error, setError] = useState(null);
   const [batchesByReagent, setBatchesByReagent] = useState({}); // id -> batches | 'loading'
   const [expanded, setExpanded] = useState(() => new Set());
-  // batchId -> { reagent, batch }: survives new searches
+  // batchId -> { reagent, batch, count }: survives new searches.
+  // count = stickers to print for that batch, one per bottle by default
   const [selected, setSelected] = useState(() => new Map());
-  const [copies, setCopies] = useState(1);
   const [layout, setLayout] = useState(loadLayout);
   const [previewWidth, setPreviewWidth] = useState(420);
   const previewRef = useRef(null);
@@ -71,7 +99,7 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
   // Reset when opened
   useEffect(() => {
     if (!isOpen) return;
-    setQuery(''); setSelected(new Map()); setExpanded(new Set()); setCopies(1); setError(null);
+    setQuery(''); setSelected(new Map()); setExpanded(new Set()); setError(null);
   }, [isOpen]);
 
   // Search (debounced); empty query lists the first reagents
@@ -129,7 +157,7 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
 
   const toggleBatch = (reagent, batch, on) => setSelected(prev => {
     const next = new Map(prev);
-    if (on) next.set(batch.id, { reagent, batch }); else next.delete(batch.id);
+    if (on) next.set(batch.id, { reagent, batch, count: bottleCount(batch) }); else next.delete(batch.id);
     return next;
   });
 
@@ -143,27 +171,41 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
     const list = await loadBatches(reagent);
     setSelected(prev => {
       const next = new Map(prev);
-      list.forEach(b => next.set(b.id, { reagent, batch: b }));
+      list.forEach(b => { if (!next.has(b.id)) next.set(b.id, { reagent, batch: b, count: bottleCount(b) }); });
       return next;
     });
   };
 
+  const setCount = (batchId, count) => setSelected(prev => {
+    const cur = prev.get(batchId);
+    if (!cur) return prev;
+    const next = new Map(prev);
+    next.set(batchId, { ...cur, count });
+    return next;
+  });
+
   const items = useMemo(() => Array.from(selected.values()), [selected]);
-  const stickerCount = items.length * copies;
+  const stickerCount = items.reduce((sum, i) => sum + i.count, 0);
   const sheetCount = layout === 'sheet' ? Math.ceil(stickerCount / STICKERS_PER_SHEET) : stickerCount;
 
   const previewHtml = useMemo(() => {
     if (!items.length) return '';
     if (layout === 'sheet') {
-      // the first A4 sheet exactly as printed
-      return buildStickersDocument(items.slice(0, STICKERS_PER_SHEET), { copies: 1, layout: 'sheet' })
+      // the first A4 sheet exactly as printed (with the per-batch counts)
+      const firstSheet = [];
+      for (const it of items) {
+        const room = STICKERS_PER_SHEET - firstSheet.reduce((s, x) => s + x.count, 0);
+        if (room <= 0) break;
+        firstSheet.push({ ...it, count: Math.min(it.count, room) });
+      }
+      return buildStickersDocument(firstSheet, { layout: 'sheet' })
         .replace('</style>', ' body.sheets { background: #fff; } .sheet { margin: 0 !important; box-shadow: none !important; }</style>');
     }
     return buildStickersDocument(items.slice(-1), { preview: true });
   }, [items, layout]);
 
   const handlePrint = () => {
-    printStickerItems(items, { copies, layout, title: `Stickers (${stickerCount})` });
+    printStickerItems(items, { layout, title: `Stickers (${stickerCount})` });
   };
 
   const setLayoutSaved = (v) => { setLayout(v); saveLayout(v); };
@@ -274,16 +316,29 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
                       {Array.isArray(list) && list.length === 0 && (
                         <div style={{ fontSize: '0.8rem', color: '#a0aec0' }}>No batches in stock.</div>
                       )}
-                      {Array.isArray(list) && list.map(b => (
-                        <label key={b.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#2d3748', cursor: 'pointer', padding: '3px 0' }}>
-                          <input type="checkbox" style={checkbox} checked={selected.has(b.id)}
-                            onChange={e => toggleBatch(r, b, e.target.checked)} />
-                          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            <b>{b.batch_number || '—'}</b>
-                            <span style={{ color: '#718096' }}> · {b.quantity} {b.unit}{b.expiry_date ? ` · exp ${fmtDate(b.expiry_date)}` : ''}</span>
-                          </span>
-                        </label>
-                      ))}
+                      {Array.isArray(list) && list.map(b => {
+                        const sel = selected.get(b.id);
+                        const bottles = bottleCount(b);
+                        return (
+                          <div key={b.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#2d3748', padding: '3px 0', minHeight: '30px' }}>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: 0, cursor: 'pointer' }}>
+                              <input type="checkbox" style={checkbox} checked={!!sel}
+                                onChange={e => toggleBatch(r, b, e.target.checked)} />
+                              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                <b>{b.batch_number || '—'}</b>
+                                <span style={{ color: '#718096' }}>
+                                  {' · '}{b.quantity} {b.unit}
+                                  {' · '}{bottles} bottle{bottles !== 1 ? 's' : ''}
+                                  {b.expiry_date ? ` · exp ${fmtDate(b.expiry_date)}` : ''}
+                                </span>
+                              </span>
+                            </label>
+                            {sel && (
+                              <CountStepper value={sel.count} onChange={c => setCount(b.id, c)} name={b.batch_number || r.name} />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -291,19 +346,36 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
             })}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' }}>
+          {/* Everything ticked, whatever the current search shows */}
+          {items.length > 0 && (
+            <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', padding: '6px 10px' }}>
+              <div style={{ ...label, marginBottom: '4px' }}>
+                To print · {stickerCount} sticker{stickerCount !== 1 ? 's' : ''}
+              </div>
+              <div style={{ maxHeight: '180px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                {items.map(({ reagent, batch, count }) => (
+                  <div key={batch.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', minHeight: '30px' }}>
+                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <b>{reagent.name}</b>
+                      <span style={{ color: '#718096' }}> · {batch.batch_number || '—'}</span>
+                    </span>
+                    <CountStepper value={count} onChange={c => setCount(batch.id, c)} name={batch.batch_number || reagent.name} />
+                    <button type="button" onClick={() => toggleBatch(reagent, batch, false)}
+                      aria-label={`Remove ${batch.batch_number || reagent.name}`}
+                      style={{ border: 'none', background: 'none', color: '#a0aec0', cursor: 'pointer', fontSize: '16px', padding: '0 2px' }}>×</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
             <div>
               <label style={label} htmlFor="sticker-layout">Layout</label>
               <select id="sticker-layout" value={layout} onChange={e => setLayoutSaved(e.target.value)} style={input}>
                 <option value="sheet">A4 sheet · {STICKERS_PER_SHEET} per page</option>
                 <option value="single">One per page (label printer)</option>
               </select>
-            </div>
-            <div>
-              <label style={label} htmlFor="sticker-copies">Copies per batch</label>
-              <input id="sticker-copies" type="number" min="1" max="20" step="1" value={copies}
-                onChange={e => setCopies(Math.min(20, Math.max(1, parseInt(e.target.value, 10) || 1)))}
-                style={input} />
             </div>
           </div>
 
@@ -327,7 +399,9 @@ const StickerPrintModal = ({ isOpen, onClose }) => {
           ) : (
             <>
               <span style={{ fontSize: '0.75rem', color: '#718096' }}>
-                {layout === 'sheet' ? `First sheet (${Math.min(items.length, STICKERS_PER_SHEET)} of ${items.length} batches, copies not shown)` : 'Last ticked batch'}
+                {layout === 'sheet'
+                  ? `First sheet (${Math.min(stickerCount, STICKERS_PER_SHEET)} of ${stickerCount} stickers)`
+                  : 'Last ticked batch'}
               </span>
               <ScaledFrame
                 html={previewHtml}
