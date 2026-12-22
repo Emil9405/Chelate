@@ -10,6 +10,10 @@
 // A batch number that looks like one already in Chelate (l/I, a cut-off digit,
 // the pack typed after it, or the same number under another reagent) has to be
 // chosen or confirmed as new before it is received.
+//
+// Demo: a bottle without a readable code can be added from a photo of its label.
+// The text is read on the device and checked by the person first (LabelPhotoReview);
+// an administrator can switch this off for everyone.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../services/api';
@@ -19,6 +23,8 @@ import CameraView from './CameraView';
 import LabelPrintModal from './LabelPrintModal';
 import useCameraScanner from './useCameraScanner';
 import ArticleBackfill from './ArticleBackfill';
+import LabelPhotoReview, { DemoBadge } from './LabelPhotoReview';
+import { MAKERS, createLabelReader } from './labelPhoto';
 import { canonUnit, casOk, unitFactor } from './codes';
 
 const UNITS = ['g', 'mg', 'kg', 'mL', 'L', 'pcs'];
@@ -80,21 +86,25 @@ const countOf = (g) => Number(g.count) || 0;
 /** Bottles with the same article, batch and pack are one group */
 const sigOf = (code) => [code.series, code.catalog || code.gtin || '', code.batch || '', code.pack ? code.pack.raw : ''].join('|');
 
+/** Without an article or a batch two different bottles would look the same: no adding up */
+const groupSig = (code) => (code.format === 'label_text' && !(code.catalog && code.batch) ? null : sigOf(code));
+
 let groupSeq = 0;
 
 const baseUnitOf = (unit) => (unit === 'mL' || unit === 'L' ? 'mL' : 'g');
 
 /** First values of a new group: what the code and the stored article already say */
-const seedGroup = (scan) => {
+const seedGroup = (scan, label = null) => {
   const code = scan.code;
   const existing = scan.batch;
   const pack = existing && existing.pack_size
     ? { value: existing.pack_size, unit: canonUnit(existing.unit) || existing.unit }
     : scan.suggested_pack;
-  const sig = sigOf(code);
   groupSeq += 1;
+  const sig = groupSig(code) || `incomplete#${groupSeq}`;
   return {
     sig,
+    label, // read from a photo: { cas, name, maker, articleSure }
     key: `${sig}#${groupSeq}`,
     scan,
     count: 1,
@@ -140,7 +150,8 @@ const groupProblem = (g) => {
 // ---------- reagent picker ----------
 
 const ReagentPicker = ({ group, onChange }) => {
-  const [q, setQ] = useState('');
+  const hint = group.label || {};
+  const [q, setQ] = useState(hint.cas || hint.name || '');
   const [found, setFound] = useState([]);
   const [searching, setSearching] = useState(false);
   const [articles, setArticles] = useState({});
@@ -239,7 +250,7 @@ const ReagentPicker = ({ group, onChange }) => {
       {q.trim().length >= 2 && !searching && found.length === 0 && (
         <div style={{ fontSize: '0.8rem', color: '#718096', marginTop: '4px' }}>No reagent found.</div>
       )}
-      <button type="button" onClick={() => { setCreating(true); onChange({ draft: { name: q.trim(), cas: '', formula: '' } }); }}
+      <button type="button" onClick={() => { setCreating(true); onChange({ draft: { name: hint.name || q.trim(), cas: hint.cas || '', formula: '' } }); }}
         style={{ background: 'none', border: 'none', color: '#2b6cb0', fontWeight: 700, padding: '8px 0 0', cursor: 'pointer' }}>
         + New reagent
       </button>
@@ -459,7 +470,7 @@ const Chip = ({ tone, children }) => (
 
 // ---------- session ----------
 
-const ReceiveSession = ({ initialScan, onDone }) => {
+const ReceiveSession = ({ user, initialScan, onDone }) => {
   const isMobile = useIsMobile();
   const fileRef = useRef(null);
   const busyRef = useRef(false);
@@ -470,6 +481,13 @@ const ReceiveSession = ({ initialScan, onDone }) => {
   const [shelf, setShelf] = useState(null);
   const [saving, setSaving] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const labelFileRef = useRef(null);
+  const readerRef = useRef(null);
+  const [labelOn, setLabelOn] = useState(null);     // the demo switch; null until known
+  const [labelStage, setLabelStage] = useState(''); // '' | loading | reading
+  const [reading, setReading] = useState(null);     // { id, maker, fields } to be checked
+  const [labelError, setLabelError] = useState('');
+  const isAdmin = String((user && user.role) || '').toLowerCase() === 'admin';
 
   const note = useCallback((tone, text) => {
     setNotes(prev => [{ id: Date.now() + Math.random(), tone, text }, ...prev].slice(0, 4));
@@ -478,6 +496,17 @@ const ReceiveSession = ({ initialScan, onDone }) => {
   const update = useCallback((key, patch) => {
     // Editing a group that failed clears its error; an explicit state in the patch wins
     setGroups(prev => prev.map(g => (g.key === key ? { ...g, ...patch, state: patch.state || (g.state === 'error' ? 'ready' : g.state) } : g)));
+  }, []);
+
+  const addScan = useCallback((scan, label = null) => {
+    const sig = groupSig(scan.code);
+    setGroups(prev => {
+      const hit = sig && prev.find(g => g.sig === sig && g.state !== 'done');
+      if (hit) return prev.map(g => (g === hit ? { ...g, count: Math.min(MAX_BOTTLES, countOf(g) + 1) } : g));
+      // newest first: it is the one the person is looking at
+      return [seedGroup(scan, label), ...prev];
+    });
+    if (navigator.vibrate) navigator.vibrate(40);
   }, []);
 
   const handle = useCallback(async (raw) => {
@@ -510,21 +539,14 @@ const ReceiveSession = ({ initialScan, onDone }) => {
           : 'This barcode has no batch number. Scan the square Data Matrix instead.');
         return;
       }
-      const sig = sigOf(code);
-      setGroups(prev => {
-        const hit = prev.find(g => g.sig === sig && g.state !== 'done');
-        if (hit) return prev.map(g => (g === hit ? { ...g, count: Math.min(MAX_BOTTLES, countOf(g) + 1) } : g));
-        // newest first: it is the one the person is looking at
-        return [seedGroup(r.supplier), ...prev];
-      });
-      if (navigator.vibrate) navigator.vibrate(40);
+      addScan(r.supplier);
     } catch (e) {
       note('error', (e.message || 'Could not read the code').replace(/^(Bad Request|Not Found): /, ''));
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [note]);
+  }, [note, addScan]);
 
   const scanner = useCameraScanner({ onCode: handle, continuous: true, cooldownMs: 1500 });
   const { liveSupported, start, stop, cameraOn } = scanner;
@@ -544,6 +566,72 @@ const ReceiveSession = ({ initialScan, onDone }) => {
       else note('error', 'No code found in the photo. Hold the phone 10–15 cm from the symbol, without glare.');
     } catch (err) {
       note('error', err.message || 'Could not read the photo');
+    }
+  };
+
+  // ---------- demo: label photo ----------
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getSettings().then(s => { if (!cancelled) setLabelOn(!!s.label_photo_demo); }).catch(() => {});
+    return () => { cancelled = true; if (readerRef.current) readerRef.current.close(); readerRef.current = null; };
+  }, []);
+
+  const switchLabel = async (on) => {
+    try {
+      const s = await api.updateSettings({ label_photo_demo: on });
+      setLabelOn(!!s.label_photo_demo);
+      if (!on) { setReading(null); setLabelError(''); }
+    } catch (e) {
+      note('error', e.message || 'Could not change the setting');
+    }
+  };
+
+  const onLabelPhoto = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const wasOn = cameraOn;
+    stop(); // the reader needs the memory, and a live scan would interrupt the check
+    setReading(null);
+    setLabelError('');
+    setLabelStage('loading');
+    try {
+      if (!readerRef.current) readerRef.current = createLabelReader();
+      const r = await readerRef.current.read(file, setLabelStage);
+      if (!r.fields.article && !r.fields.batch && !r.fields.cas) {
+        note('error', 'No article, batch or CAS number found. Fill the frame with the label, without glare, or scan the code.');
+        if (wasOn) start();
+      } else {
+        setReading({ id: Date.now(), ...r });
+      }
+    } catch (err) {
+      if (readerRef.current) note('error', err.message || 'Could not read the label');
+    } finally {
+      setLabelStage('');
+    }
+  };
+
+  const closeReading = () => {
+    setReading(null);
+    setLabelError('');
+    if (liveSupported && isMobile) start();
+  };
+
+  const addFromLabel = async (v) => {
+    setBusy(true);
+    setLabelError('');
+    try {
+      const scan = await api.lookupLabel({
+        article: v.article || undefined, batch: v.batch || undefined, cas: v.cas || undefined,
+        maker: v.maker || undefined, expiry: v.expiry || undefined, pcode: v.pcode || undefined,
+      });
+      addScan(scan, { cas: v.cas, name: v.name, maker: v.maker, articleSure: v.articleSure });
+      closeReading();
+    } catch (err) {
+      setLabelError((err.message || 'Could not look up the label').replace(/^(Bad Request|Forbidden): /, ''));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -584,13 +672,16 @@ const ReceiveSession = ({ initialScan, onDone }) => {
           unit: g.unit,
           expiry_date: g.expiry || undefined,
           cat_number: code.catalog || undefined,
-          supplier: SERIES_NAME[code.series] || undefined,
+          supplier: SERIES_NAME[code.series] || (g.label && MAKERS[g.label.maker]) || undefined,
           pcode: code.pcode || undefined,
           position_id: shelf ? shelf.id : undefined,
           source: 'scan',
           confirm_new_batch: g.confirmedNew === checkKeyOf(g) || undefined,
         };
-        if (code.catalog) {
+        // An article is remembered for good, so not from a photo that was read with doubt, and not
+        // for other makers, whose numbers can repeat each other
+        const learn = !g.label || (g.label.articleSure && code.series !== 'other');
+        if (code.catalog && learn) {
           body.remember = {
             series: code.series,
             catalog: code.catalog,
@@ -651,6 +742,37 @@ const ReceiveSession = ({ initialScan, onDone }) => {
           <Button type="submit" variant="secondary" disabled={!manual.trim() || busy} style={{ height: '44px' }}>Add</Button>
         </form>
       </div>
+
+      {labelOn && !reading && (
+        <div style={{ marginTop: '10px', border: '1px dashed #b794f4', borderRadius: '12px', padding: '10px 12px' }}>
+          <input ref={labelFileRef} type="file" accept="image/*" capture="environment" onChange={onLabelPhoto}
+            aria-label="Photo of the label" style={{ display: 'none' }} />
+          <Button variant="secondary" onClick={() => labelFileRef.current && labelFileRef.current.click()}
+            disabled={!!labelStage || busy} style={{ width: '100%', height: '44px' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              {labelStage === 'loading' ? 'Loading the reader…' : labelStage === 'reading' ? 'Reading the label…' : 'Read the label from a photo'}
+              <DemoBadge />
+            </span>
+          </Button>
+          <div style={{ fontSize: '0.75rem', color: '#718096', marginTop: '6px' }}>
+            {labelStage
+              ? 'This can take some seconds; the first time it also loads about 25 MB.'
+              : 'For bottles without a readable code. The photo stays on this device, and you check the result before it is used.'}
+          </div>
+          {isAdmin && !labelStage && (
+            <button type="button" onClick={() => switchLabel(false)} style={{ ...linkBtn, fontSize: '0.75rem' }}>Turn off for everyone</button>
+          )}
+        </div>
+      )}
+      {labelOn === false && isAdmin && (
+        <div style={{ fontSize: '0.75rem', color: '#718096', marginTop: '10px' }}>
+          Reading labels from a photo <DemoBadge /> is off.{' '}
+          <button type="button" onClick={() => switchLabel(true)} style={{ ...linkBtn, padding: 0, fontSize: '0.75rem' }}>Turn on for everyone</button>
+        </div>
+      )}
+      {reading && (
+        <LabelPhotoReview key={reading.id} reading={reading} busy={busy} error={labelError} onAdd={addFromLabel} onCancel={closeReading} />
+      )}
 
       {notes.length > 0 && (
         <ul aria-label="Messages" style={{ listStyle: 'none', margin: '10px 0 0', padding: 0, display: 'flex', flexDirection: 'column', gap: '6px' }}>

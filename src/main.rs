@@ -57,6 +57,7 @@ mod label_handlers;
 mod location_labels;
 mod supplier_codes;
 mod supplier_intake;
+mod app_settings;
 mod equipment_files;
 mod reagent_stock;
 mod routes;

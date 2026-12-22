@@ -16,6 +16,7 @@ pub mod archive;
 pub mod labels;
 pub mod inventory;
 pub mod intake;
+pub mod settings;
 
 use actix_web::web;
 use actix_web_httpauth::middleware::HttpAuthentication;
@@ -43,6 +44,7 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
             .configure(labels::configure)
             .configure(inventory::configure)
             .configure(intake::configure)
+            .configure(settings::configure)
             // Unit conversion
             .service(
                 web::scope("/units")

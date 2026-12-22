@@ -570,6 +570,11 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("supplier intake migration: {}", e))?;
 
+    // ==================== SWITCHES ====================
+    crate::app_settings::run_migrations(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("settings migration: {}", e))?;
+
     // ==================== PERFORMANCE INDEXES ====================
     ensure_performance_indexes(pool).await?;
 
