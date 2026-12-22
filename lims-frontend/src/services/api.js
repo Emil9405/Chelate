@@ -483,6 +483,31 @@ export const api = {
         return response?.data || response;
     },
 
+    // Demo: text of a label read from a photo and checked by a person -> same answer as a
+    // scanned manufacturer code. Writes nothing.
+    lookupLabel: async (body) => {
+        const response = await apiCall(`${API_V1_BASE}/intake/label`, {
+            method: 'POST',
+            body: JSON.stringify(body),
+        });
+        return response?.data || response;
+    },
+
+    // Switches for the whole installation: { label_photo_demo }
+    getSettings: async () => {
+        const response = await apiCall(`${API_V1_BASE}/settings`);
+        return response?.data || {};
+    },
+
+    // Administrators only
+    updateSettings: async (body) => {
+        const response = await apiCall(`${API_V1_BASE}/settings`, {
+            method: 'PUT',
+            body: JSON.stringify(body),
+        });
+        return response?.data || {};
+    },
+
     // Link a supplier article to a reagent without receiving anything
     linkSupplierProduct: async (body) => {
         return await apiCall(`${API_V1_BASE}/intake/products`, {

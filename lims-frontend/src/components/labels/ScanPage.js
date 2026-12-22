@@ -248,7 +248,7 @@ const ScanPage = ({ user }) => {
       <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={onPhoto} style={{ display: 'none' }} />
 
       {receiving ? (
-        <ReceiveSession initialScan={receiving.scan} onDone={finishReceiving} />
+        <ReceiveSession user={user} initialScan={receiving.scan} onDone={finishReceiving} />
       ) : putHere ? (
         <PlaceHere shelf={putHere} onSwitchShelf={setPutHere} onDone={finishPutHere} />
       ) : (

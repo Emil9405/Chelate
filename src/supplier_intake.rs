@@ -37,7 +37,7 @@ use crate::auth_handlers::{self, BatchAction};
 use crate::container_history;
 use crate::error::{ApiError, ApiResult};
 use crate::handlers::ApiResponse;
-use crate::supplier_codes::{article_key, typed_merck_pack_code, ArticleKey, Series, SupplierCode};
+use crate::supplier_codes::{article_key, code_from_label, typed_merck_pack_code, ArticleKey, Series, SupplierCode};
 use crate::AppState;
 
 pub const MAX_BOTTLES: i64 = 500;
@@ -1166,6 +1166,61 @@ pub async fn receive_handler(
     Ok(HttpResponse::Created().json(ApiResponse::success(result)))
 }
 
+/// What a person confirmed after a label photo was read on their phone
+#[derive(Debug, Deserialize)]
+pub struct LabelRequest {
+    pub article: Option<String>,
+    pub batch: Option<String>,
+    pub cas: Option<String>,
+    pub maker: Option<String>,
+    pub expiry: Option<NaiveDate>,
+    pub pcode: Option<String>,
+}
+
+pub async fn label_info(pool: &SqlitePool, req: &LabelRequest) -> ApiResult<SupplierScan> {
+    for (name, v) in [
+        ("Article", &req.article), ("Batch number", &req.batch), ("CAS number", &req.cas),
+        ("Maker", &req.maker), ("Pcode", &req.pcode),
+    ] {
+        if v.as_deref().map(|s| s.chars().count() > 100).unwrap_or(false) {
+            return Err(ApiError::BadRequest(format!("{} is too long", name)));
+        }
+    }
+    let code = code_from_label(
+        req.article.as_deref(), req.batch.as_deref(), req.maker.as_deref(), req.expiry, req.pcode.as_deref(),
+    );
+    if code.catalog.is_none() && code.batch.is_none() && clean(&req.cas).is_none() {
+        return Err(ApiError::BadRequest("Enter at least the article, the batch or the CAS number".to_string()));
+    }
+    let mut scan = scan_info(pool, code).await?;
+    // The article says one substance and the CAS on the label another: one of them was misread
+    let known_cas = scan.reagent.as_ref().and_then(|r| clean(&r.cas_number));
+    if let (Some(label), Some(known)) = (clean(&req.cas), known_cas) {
+        if label != known {
+            scan.code.warnings.push(format!(
+                "CAS on the label is {}, but this article is linked to CAS {}. Check the article number.",
+                label, known
+            ));
+        }
+    }
+    Ok(scan)
+}
+
+/// POST /intake/label: looks up the text of a label. Writes nothing; receiving itself goes
+/// through `/intake/receive` like for a scanned code.
+pub async fn label_handler(
+    app_state: web::Data<Arc<AppState>>,
+    body: web::Json<LabelRequest>,
+    http_request: HttpRequest,
+) -> ApiResult<HttpResponse> {
+    auth_handlers::check_batch_permission_async(&http_request, BatchAction::Create, &app_state.db_pool).await?;
+    if !crate::app_settings::label_photo_enabled(&app_state.db_pool).await? {
+        return Err(ApiError::Forbidden("Reading labels from a photo is switched off".to_string()));
+    }
+    let scan = label_info(&app_state.db_pool, &body).await?;
+    Ok(HttpResponse::Ok().json(ApiResponse::success(scan)))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LinkProductRequest {
     pub series: String,
@@ -1595,6 +1650,62 @@ mod tests {
         let sigma = parse_supplier_code("W228605-1KG-K;MKCH5601;102136798").unwrap();
         assert_eq!(suggest_pack(&sigma, None), Some(SuggestedPack { value: 1.0, unit: "kg".to_string() }));
         let _ = pool;
+    }
+
+    fn label(article: &str, batch: &str, maker: Option<&str>, cas: Option<&str>) -> LabelRequest {
+        LabelRequest {
+            article: Some(article.into()), batch: Some(batch.into()), maker: maker.map(Into::into),
+            cas: cas.map(Into::into), expiry: None, pcode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_label_photo_gives_the_same_article_as_the_data_matrix() {
+        let pool = setup().await;
+        let scanned = parse_supplier_code("(01)04022536028606(10)A1335066(240)1020661000").unwrap();
+        let read = label_info(&pool, &label("1.02066.1000", "A1335066", Some("merck"), None)).await.unwrap().code;
+        assert_eq!((read.series, &read.catalog, &read.batch), (scanned.series, &scanned.catalog, &scanned.batch));
+        assert_eq!(read.pack, scanned.pack);
+
+        let scanned = parse_supplier_code("W508209-100G-K,MKCF3567").unwrap();
+        let read = label_info(&pool, &label("w508209-100g-k", " MKCF 3567", None, None)).await.unwrap().code;
+        assert_eq!((read.series, read.catalog, read.pack, read.grade_suffix, read.batch),
+            (scanned.series, scanned.catalog, scanned.pack, scanned.grade_suffix, scanned.batch));
+    }
+
+    #[tokio::test]
+    async fn articles_of_other_makers_are_not_taken_for_sigma() {
+        let pool = setup().await;
+        let c = label_info(&pool, &label("C805172-500g", "C804135", Some("macklin"), None)).await.unwrap().code;
+        assert_eq!((c.series, c.catalog.as_deref()), (Series::Other, Some("C805172")));
+        assert_eq!(c.pack.unwrap().value, Some(500.0));
+        let c = label_info(&pool, &label("24608.321", "11C230505", Some("vwr"), None)).await.unwrap().code;
+        assert_eq!((c.series, c.catalog.as_deref()), (Series::Other, Some("24608.321")));
+        // six digits, no maker, a batch number of neither kind
+        let c = label_info(&pool, &label("105426", "123", None, None)).await.unwrap().code;
+        assert_eq!((c.series, c.warnings.len()), (Series::Other, 1));
+    }
+
+    #[tokio::test]
+    async fn a_label_cas_that_contradicts_the_article_is_pointed_out() {
+        let pool = setup().await;
+        let mut req = request("r2", "I1322907", 1);
+        req.remember = Some(RememberProduct {
+            series: "merck".into(), catalog: "100030".into(), gtin: None, pack_unit: Some("mL".into()), pack_code: None,
+        });
+        receive(&pool, "u1", &req).await.unwrap();
+        let ok = label_info(&pool, &label("1.00030.2500", "I1322907", Some("merck"), Some("75-05-8"))).await.unwrap();
+        assert_eq!(ok.reagent.unwrap().id, "r2");
+        assert!(ok.batch.is_some());
+        assert!(ok.code.warnings.is_empty());
+        let bad = label_info(&pool, &label("1.00030.2500", "I1322907", Some("merck"), Some("67-64-1"))).await.unwrap();
+        assert_eq!(bad.code.warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_label_is_refused() {
+        let pool = setup().await;
+        assert!(label_info(&pool, &label(" ", "", None, Some(" "))).await.is_err());
     }
 
     #[tokio::test]

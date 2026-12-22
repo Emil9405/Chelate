@@ -31,6 +31,8 @@ pub enum CodeFormat {
     SigmaText,
     MerckArticle,
     Gtin,
+    /// Not a code: the printed text of a label, read from a photo and checked by a person
+    LabelText,
 }
 
 /// Article numbering family. `merck` articles are 10-digit codes (article + pack),
@@ -184,6 +186,55 @@ pub fn article_key(cat_number: &str, batch_number: Option<&str>) -> ArticleKey {
     } else {
         ArticleKey::Ambiguous { catalog: art }
     }
+}
+
+/// The article and batch printed on a label (read from a photo) in the same terms as a
+/// scanned code, so that the Data Matrix of the same bottle falls into the same group.
+/// `maker` is `merck`, `sigma`, another maker, or None when it was not recognised.
+pub fn code_from_label(
+    article: Option<&str>,
+    batch: Option<&str>,
+    maker: Option<&str>,
+    expiry: Option<NaiveDate>,
+    pcode: Option<&str>,
+) -> SupplierCode {
+    let squeeze = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase() };
+    let batch = batch.map(squeeze).filter(|b| !b.is_empty());
+    let article = article.map(squeeze).filter(|a| !a.is_empty());
+    let mut code = SupplierCode::empty(CodeFormat::LabelText, Series::Other);
+
+    if let Some(a) = article.as_deref() {
+        let sized = SIGMA_ARTICLE_RE.captures(a);
+        let key = match maker {
+            Some("merck") | Some("sigma") | None => article_key(a, batch.as_deref()),
+            Some(_) => ArticleKey::Unrecognised,
+        };
+        let (series, catalog) = match key {
+            ArticleKey::Known { series, catalog } => (series, catalog),
+            ArticleKey::Ambiguous { catalog } if maker == Some("merck") => (Series::Merck, catalog),
+            ArticleKey::Ambiguous { catalog } if maker == Some("sigma") => (Series::Sigma, catalog),
+            ArticleKey::Ambiguous { catalog } => {
+                code.warnings.push("This number can be a Merck or a Sigma-Aldrich article. Check the maker.".to_string());
+                (Series::Other, catalog)
+            }
+            // Other makers number their articles independently: kept as printed, without the size
+            ArticleKey::Unrecognised => (Series::Other, sized.as_ref().map(|c| c[1].to_string()).unwrap_or_else(|| a.to_string())),
+        };
+        code.pack = match typed_merck_pack_code(a).filter(|_| series == Series::Merck) {
+            Some(raw) => Some(Pack { value: raw.parse().ok(), raw, unit: None }),
+            None => sized.as_ref().and_then(|c| pack_from_size(&c[2])),
+        };
+        code.grade_suffix = sized
+            .as_ref()
+            .map(|c| c[3].trim_start_matches('-').to_string())
+            .filter(|s| !s.is_empty());
+        code.series = series;
+        code.catalog = Some(catalog);
+    }
+    code.batch = batch;
+    code.expiry = expiry;
+    code.pcode = pcode.map(squeeze).filter(|p| !p.is_empty());
+    code
 }
 
 // ==================== ENTRY POINT ====================
