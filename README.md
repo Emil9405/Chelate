@@ -1,7 +1,7 @@
 # Chelate LIMS
 
 ![Build Status](https://img.shields.io/badge/build-passing-brightgreen)
-![Rust](https://img.shields.io/badge/rust-1.70+-orange)
+![Rust](https://img.shields.io/badge/rust-1.85+-orange)
 ![React](https://img.shields.io/badge/react-18.x-61dafb)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)
 
@@ -138,7 +138,7 @@ Chelate LIMS is a modern web-based system for chemical inventory tracking, equip
 | **Backend** | Rust, Actix-web 4, Tokio |
 | **Database** | SQLite (FTS5), SQLx; tables and migrations are created automatically on start |
 | **Auth** | JWT (HMAC, rotating secret), bcrypt password hashing |
-| **Frontend** | React 18 (JavaScript, Create React App), inline styles, zxing-wasm for Data Matrix |
+| **Frontend** | React 18 (JavaScript, Create React App), inline styles, zxing-wasm for Data Matrix and QR, onnxruntime-web for the label photo demo |
 | **Deploy** | Single binary + static frontend build, Linux (systemd), behind nginx for HTTPS |
 
 ---
@@ -147,7 +147,7 @@ Chelate LIMS is a modern web-based system for chemical inventory tracking, equip
 
 ### Prerequisites
 
-- Rust 1.70+ (stable)
+- Rust 1.85+ (stable; required by the locked dependencies)
 - Node.js 18+
 - SQLite with FTS5 (bundled with the Rust SQLite driver)
 
@@ -202,6 +202,11 @@ falls back to taking a photo of the label, which works on any phone. A USB or Bl
 scanner in keyboard mode works on the same page, and so does typing the 8-character code
 printed under each symbol.
 
+**Reading a label from a photo (demo):** works over plain HTTP too. The first use downloads
+about 25 MB to the phone from your own server (models and runtime, cached afterwards); one
+label takes seconds, longer on older phones. An administrator can switch it off for everyone
+under the button on the receiving page.
+
 ---
 
 ## Project Structure
@@ -216,6 +221,8 @@ Chelate/
 │   ├── auth.rs, auth_handlers.rs, jwt_rotation.rs
 │   ├── *_handlers.rs            # reagents, batches, containers, storage, rooms,
 │   │                            #   equipment, experiments, reports, labels, inventory
+│   ├── supplier_codes.rs, supplier_intake.rs   # manufacturer codes and labels, receiving
+│   ├── app_settings.rs          # switches for the whole installation
 │   ├── consumption.rs           # the single write-off path and low-stock rule
 │   ├── container_history.rs     # bottle journal and placement changes
 │   ├── models/                  # data models
@@ -225,12 +232,14 @@ Chelate/
 ├── lims-frontend/
 │   ├── src/
 │   │   ├── components/          # React components
-│   │   │   ├── labels/          # Data Matrix labels, scan page, bottle history
+│   │   │   ├── labels/          # labels, scan page, receiving, label photo (demo)
 │   │   │   ├── inventory/       # inventory checks
 │   │   │   ├── storage/         # rooms, cabinets, shelves
 │   │   │   ├── Reagents/, Modals/, experiment/
 │   │   │   └── hooks/
-│   │   └── services/            # API client
+│   │   ├── services/            # API client
+│   │   └── vendor/chelate-vision/   # label reader and its models (copy, do not edit here)
+│   ├── public/vision/           # loader of the label reader's runtime
 │   └── package.json
 ├── screenshots/
 └── README.md
@@ -263,12 +272,13 @@ Tokens last `AUTH_TOKEN_EXPIRATION_HOURS` hours (default 24). There is no refres
 | Batches | `GET/POST /reagents/{id}/batches`, `GET/PUT/DELETE /reagents/{rid}/batches/{id}`, `POST …/use`, `GET …/usage`, `GET /batches/low-stock`, `GET /batches/expiring`, `POST /batches/filter` |
 | Bottles | `GET/POST /batches/{id}/containers`, `POST /containers/{id}/place`, `PUT /containers/{id}/move`, `DELETE /containers/{id}/unplace`, `POST /containers/{id}/use`, `GET /containers/{id}/history`, `POST /containers/place-bulk`, `move-bulk` |
 | Labels | `POST /labels/containers` and `POST /labels/locations` (label data), `GET /labels/resolve?code=` (scan lookup for a bottle, a place or a manufacturer code) |
-| Intake | `POST /intake/receive` (batch with N bottles, optional shelf, remembers the article), `PUT /intake/products` (link an article to a reagent), `GET /intake/batch-check` (same or similar batch numbers), `GET /intake/products?reagent_ids=` (articles of reagents), `GET`/`POST /intake/products/backfill` (link articles and learn pack sizes from stored catalog numbers: preview / apply) |
+| Intake | `POST /intake/receive` (batch with N bottles, optional shelf, remembers the article), `POST /intake/label` (looks up the text of a label, writes nothing), `PUT /intake/products` (link an article to a reagent), `GET /intake/batch-check` (same or similar batch numbers), `GET /intake/products?reagent_ids=` (articles of reagents), `GET`/`POST /intake/products/backfill` (link articles and learn pack sizes from stored catalog numbers: preview / apply) |
 | Inventory checks | `GET/POST /inventory/sessions`, `GET /inventory/sessions/{id}`, `POST …/scan`, `…/items/{id}/resolve`, `…/close`, `…/cancel` |
 | Storage | `/storage/zones`, `/storage/positions`, `/storage/hierarchy`, `/rooms` |
 | Equipment | `/equipment`, `/equipment/{id}/parts`, `…/maintenance`, `…/files` |
 | Experiments | `/experiments`, `/experiments/{id}/start`, `complete`, `cancel`, `…/reagents` |
 | Reports & dashboard | `/reports/presets`, `/reports/generate`, `/reports/export`, `/dashboard/stats` |
+| Settings | `GET /settings` (any user), `PUT /settings` (admin): `{"label_photo_demo": true}` |
 | Admin | `/auth/users`, `/auth/users/{id}/permissions`, `/admin/archive/*` |
 
 **Create reagent example:**
@@ -292,9 +302,11 @@ SQLite. Tables are created and migrated automatically at startup.
 | Inventory | `reagents`, `batches`, `batch_containers`, `batch_placements`, `batch_requalifications`, `usage_logs` |
 | Storage | `rooms`, `storage_zones`, `storage_positions` |
 | History & checks | `container_events` (bottle journal), `inventory_sessions`, `inventory_items` |
+| Receiving | `supplier_products` (article → reagent), `supplier_gtins`, `supplier_packs` |
 | Equipment | `equipment`, `equipment_parts`, `equipment_maintenance`, `equipment_files` |
 | Experiments | `experiments`, `experiment_reagents` |
 | Users & security | `users`, `user_permissions`, `jwt_rotation_log`, `audit_logs` |
+| Settings | `app_settings` |
 
 Full-text search uses FTS5 virtual tables over reagents.
 
@@ -311,9 +323,11 @@ Configuration is read from the environment and from a `.env` file in the working
 | `LIMS_PORT` | `8080` | Port |
 | `DATABASE_URL` | `lims.db` | Path of the SQLite file |
 | `JWT_SECRET` | generated | Signing secret; saved to `.env` if missing; rotated automatically |
+| `JWT_SECRET_PREVIOUS` | – | Written by the automatic rotation next to `JWT_SECRET`; do not edit |
 | `ALLOWED_ORIGINS` | localhost:3000 and :8080 | Comma-separated CORS origins |
 | `FRONTEND_BUILD_DIR` | `../lims-frontend/build` | Built frontend (production) |
 | `DEFAULT_ADMIN_PASSWORD` | random | Password of the first `admin` user |
+| `DATABASE_MAX_CONNECTIONS` / `DATABASE_MIN_CONNECTIONS` | `10` / `1` | Connection pool |
 | `LOW_STOCK_PERCENT` | `20` | Low-stock threshold, % of a batch's original quantity |
 | `AUTH_TOKEN_EXPIRATION_HOURS` | `24` | Token lifetime |
 | `AUTH_MAX_LOGIN_ATTEMPTS` / `AUTH_LOCKOUT_DURATION_MINUTES` | `5` / `15` | Login lockout |
@@ -337,12 +351,10 @@ FRONTEND_BUILD_DIR=/opt/Chelate/lims-frontend/build
 ## Testing
 
 ```bash
-# Backend unit tests
 cargo test
-
-# Frontend tests
-cd lims-frontend && npm test
 ```
+
+The frontend has no automated tests yet; check that it builds with `cd lims-frontend && npm run build`.
 
 ---
 
@@ -355,6 +367,7 @@ cd lims-frontend && npm test
 | CORS errors in the browser | `ALLOWED_ORIGINS` must contain the exact URL (scheme, host, port) the site is opened at |
 | Blank page or 404 for the frontend in production | `FRONTEND_BUILD_DIR` must point to `lims-frontend/build` after `npm run build` |
 | Scan page shows no camera | The camera needs HTTPS. Use a certificate, or scan with a photo, a typed code or a USB scanner |
+| "Reading the label" fails or never ends | The phone must be able to load `/vision/` and `/static/media/` from the server; a proxy must not block `.mjs`, `.wasm` or `.onnx` files. Old phones may lack the memory: scan the code or type the data |
 | Forgot a user's password | Another admin can reset it under Users (`PUT /api/v1/auth/users/{id}/reset-password`) |
 
 ---
@@ -371,6 +384,8 @@ cd lims-frontend && npm test
 - [x] Inventory checks by scanning
 - [x] Low-stock alerts as a percentage of the original quantity
 - [x] Shelf labels (scan bottle, then scan shelf)
+- [x] Receiving by scanning the manufacturer's code
+- [ ] Receiving from a photo of the label (demo; accuracy on new labels not measured yet)
 - [ ] Direct instrument integration (Agilent, Shimadzu)
 - [ ] Electronic Lab Notebook (ELN) features
 - [ ] Chemical supplier API integration
@@ -399,6 +414,8 @@ Chelate is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 - **Commercial use needs a separate license:** running it inside a company, or offering it as a paid product or service. Contact the author.
 
 The source is public, but because commercial use is restricted this is not an OSI-approved open-source license.
+
+The text recognition models in `lims-frontend/src/vendor/chelate-vision/models` are from PaddleOCR (Apache-2.0, see `NOTICE.md` there).
 
 ---
 
