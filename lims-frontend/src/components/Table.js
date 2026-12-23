@@ -2,6 +2,9 @@
 import React from 'react';
 import Button from './Button';
 
+// Column with `pinned: true` stays at the right edge while a wide table scrolls (phones)
+const pinned = { position: 'sticky', right: 0, zIndex: 1, boxShadow: '-4px 0 6px -4px rgba(0,0,0,0.15)' };
+
 const Table = ({ 
   data, 
   columns, 
@@ -74,7 +77,8 @@ const Table = ({
                 color: '#4a5568',
                 fontSize: '0.875rem',
                 textTransform: 'uppercase',
-                letterSpacing: '0.05em'
+                letterSpacing: '0.05em',
+                ...(col.pinned ? pinned : {})
               }}>
                 {col.label}
               </th>
@@ -104,7 +108,8 @@ const Table = ({
                   <td key={col.key} style={{
                     textAlign: 'left',
                     padding: '12px 16px',
-                    borderBottom: '1px solid #e2e8f0'
+                    borderBottom: '1px solid #e2e8f0',
+                    ...(col.pinned ? { ...pinned, backgroundColor: 'white' } : {})
                   }}>
                     {col.render ? col.render(item) : item[col.key]}
                   </td>

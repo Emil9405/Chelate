@@ -649,6 +649,26 @@ async fn unsplit_batch_is_in_unplaced_report() {
 }
 
 #[actix_rt::test]
+async fn split_makes_no_empty_extra_bottle() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    // 1.1 / 0.1 is 11.000000000000002 in floating point
+    for (id, quantity, size, bottles) in [("s1", 1.1, 0.1, 11), ("s2", 1200.0, 500.0, 3), ("s3", 5.0, 25.0, 1)] {
+        add_batch(pool, id, quantity).await;
+        crate::container_handlers::split_batch_into_containers(
+            state.clone(),
+            web::Path::from(id.to_string()),
+            web::Json(serde_json::from_value(serde_json::json!({ "pack_size": size })).unwrap()),
+            request_as("admin", UserRole::Admin),
+        ).await.unwrap();
+        let (n, sum): (i64, f64) = sqlx::query_as("SELECT COUNT(*), SUM(quantity) FROM batch_containers WHERE batch_id = ?")
+            .bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!(n, bottles, "{id}");
+        assert!((sum - quantity).abs() < 1e-6, "{id}: {sum}");
+    }
+}
+
+#[actix_rt::test]
 async fn reagent_edit_with_empty_molecular_weight() {
     let state = setup().await;
     let pool = &state.db_pool;

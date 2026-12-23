@@ -260,6 +260,8 @@ const PlacementModal = ({
   batchId,
   onConfirm,            // async (assignments: [{ containerIds: [], positionId }]) => void
   onClose,
+  subtitle,             // what is being placed, when the page behind does not say it
+  children,             // extra controls under the summary
 }) => {
   // Assignments: распределение контейнеров по полкам
   // [{ count: N, positionId: 'xxx', positionPath: null }]
@@ -425,6 +427,9 @@ const PlacementModal = ({
               {action === 'move' ? 'Move' : 'Place'} Containers
             </h3>
           </div>
+          {subtitle && (
+            <div style={{ margin: '6px 0 0', fontSize: '14px', fontWeight: 600, color: '#2d3748', overflowWrap: 'anywhere' }}>{subtitle}</div>
+          )}
           <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#718096' }}>
             {action === 'move'
               ? 'Select new destination(s) for the containers'
@@ -436,6 +441,7 @@ const PlacementModal = ({
         <div style={{ padding: '18px 24px 24px', flex: '1 1 auto', overflowY: 'auto', minHeight: '260px' }}>
           {/* Container summary */}
           <ContainerSummary containers={containers} action={action} />
+          {children}
 
           {/* Assignments */}
           <div style={{ marginTop: '20px' }}>

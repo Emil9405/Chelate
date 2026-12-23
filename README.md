@@ -107,7 +107,7 @@ Chelate LIMS is a modern web-based system for chemical inventory tracking, equip
 
 ### Experiments & Reports
 - **Experiments** — Plan experiments, attach reagents, start / complete / cancel them; consumption is written off from the chosen batch automatically; calendar view
-- **Reports** — Presets and custom field selection, exportable
+- **Reports** — Presets and custom field selection, exportable. The Unplaced report has a Place button on every row; a batch not yet split into bottles is split at the same time
 
 ### Equipment & Assets
 - **Maintenance Scheduler** — Calibrations, cleaning and maintenance with history (ISO 17025)
