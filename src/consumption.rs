@@ -142,7 +142,13 @@ pub struct ConsumeRequest<'a> {
     /// Where the write-off came from, for the bottle history
     /// (container_history::source: web, scan, experiment, system)
     pub source: &'a str,
+    /// The bottle is physically empty and `quantity` is what the record still says.
+    /// The stock is already gone, so neither expiry nor reservations can stop this.
+    pub bottle_empty: bool,
 }
+
+/// Purpose in usage_logs, so losses can be told from ordinary use
+pub const BOTTLE_EMPTY_PURPOSE: &str = "Bottle empty: remainder written off";
 
 impl<'a> ConsumeRequest<'a> {
     pub fn new(batch_id: &'a str, quantity: f64, user_id: Option<&'a str>) -> Self {
@@ -159,6 +165,7 @@ impl<'a> ConsumeRequest<'a> {
             allow_expired: false,
             expired_reason: None,
             source: crate::container_history::source::WEB,
+            bottle_empty: false,
         }
     }
 }
@@ -326,7 +333,7 @@ pub async fn consume_from_batch(
     let expiry_str = batch.expiry_date.map(|d| d.format("%Y-%m-%d").to_string());
     let is_expired = batch.status == "expired"
         || batch.expiry_date.map(|d| d <= now).unwrap_or(false);
-    let expired_use = if is_expired {
+    let expired_use = if is_expired && !req.bottle_empty {
         if !req.allow_expired {
             return Err(ApiError::BadRequest(format!(
                 "Batch {} expired on {}. To use it anyway, confirm and give a reason.",
@@ -347,7 +354,12 @@ pub async fn consume_from_batch(
 
     // 3. Reservations: stock reserved for experiments is not free to use,
     //    except the part this write-off fulfils.
-    let release = req.release_reserved.max(0.0).min(batch.reserved_quantity);
+    let release = if req.bottle_empty {
+        req.quantity - (batch.quantity - batch.reserved_quantity)
+    } else {
+        req.release_reserved
+    };
+    let release = release.max(0.0).min(batch.reserved_quantity);
     let reserved_for_others = (batch.reserved_quantity - release).max(0.0);
     let usable = batch.quantity - reserved_for_others;
     if req.quantity > usable + QTY_EPS {
@@ -505,6 +517,18 @@ pub async fn consume_from_batch(
         .execute(&mut *conn)
         .await?;
 
+    // The shelf of an emptied bottle is no longer a place of this batch
+    for d in draws.iter().filter(|d| d.status == "empty") {
+        let placed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM batch_placements WHERE container_id = ?)")
+            .bind(&d.container_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if placed {
+            crate::container_handlers::sync_batch_location_on(&mut *conn, req.batch_id).await?;
+            break;
+        }
+    }
+
     // 6. Usage log (the expired-use reason is kept here durably: audit_logs are pruned)
     let usage_id = Uuid::new_v4().to_string();
     let notes: Option<String> = match (&expired_use, req.notes) {
@@ -545,6 +569,13 @@ pub async fn consume_from_batch(
         for d in &draws {
             if d.opened_now {
                 record_event(conn, &NewEvent::new(&d.container_id, event::OPENED, req.source, req.user_id)).await?;
+            }
+            if req.bottle_empty {
+                let mut ev = NewEvent::new(&d.container_id, event::EMPTIED, req.source, req.user_id);
+                ev.quantity = Some(tidy(d.quantity_before));
+                ev.quantity_after = Some(0.0);
+                record_event(conn, &ev).await?;
+                continue;
             }
             let mut used = NewEvent::new(&d.container_id, event::USED, req.source, req.user_id);
             used.quantity = Some(tidy(d.quantity_before - d.quantity_after));
@@ -691,6 +722,7 @@ mod tests {
              notes TEXT, created_at TEXT)",
             "CREATE TABLE experiment_reagents (id TEXT PRIMARY KEY, experiment_id TEXT, batch_id TEXT, \
              planned_quantity REAL, is_consumed INTEGER DEFAULT 0, created_at TEXT)",
+            "CREATE TABLE batch_placements (id TEXT PRIMARY KEY, container_id TEXT, position_id TEXT)",
             "INSERT INTO reagents VALUES ('r1', 'Acetone', NULL)",
         ] {
             sqlx::query(ddl).execute(&pool).await.unwrap();

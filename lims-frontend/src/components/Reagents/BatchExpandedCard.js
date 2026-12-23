@@ -5,6 +5,9 @@ import React, { useEffect, useState } from 'react';
 import Button from '../Button';
 import { UseIcon } from './icons';
 import { getCompatibleUnits, convertQuantity } from '../../utils/units';
+import ConfirmAction from '../ConfirmAction';
+import EmptyBottleAction from '../EmptyBottleAction';
+import { api } from '../../services/api';
 import { DataMatrixIcon } from '../labels/LabelIcons';
 import {
   EditIcon,
@@ -122,7 +125,7 @@ const GroupBadge = ({ status, isOpened }) => {
 
 // ==================== GROUPED CONTAINER LIST ====================
 
-const GroupedContainerList = ({ batch, containers, loading, onSplit, onRefresh, onPlaceContainer, onMoveContainer, isMobile = false }) => {
+const GroupedContainerList = ({ batch, containers, loading, onSplit, onRefresh, onPlaceContainer, onMoveContainer, canStock = false, onChanged, isMobile = false }) => {
   if (loading) {
     return <div style={{ fontSize: '0.8rem', color: '#a0aec0', padding: '8px 0' }}>Loading containers...</div>;
   }
@@ -148,7 +151,8 @@ const GroupedContainerList = ({ batch, containers, loading, onSplit, onRefresh, 
   }
 
   const activeContainers = containers.filter(c => getStatus(c) !== 'empty' && getStatus(c) !== 'disposed');
-  const emptyCount = containers.filter(c => getStatus(c) === 'empty').length;
+  const empties = containers.filter(c => getStatus(c) === 'empty');
+  const emptyCount = empties.length;
   const disposedCount = containers.filter(c => getStatus(c) === 'disposed').length;
 
   const groups = groupContainers(activeContainers);
@@ -272,9 +276,14 @@ const GroupedContainerList = ({ batch, containers, loading, onSplit, onRefresh, 
       {(emptyCount > 0 || disposedCount > 0) && (
         <div style={{
           fontSize: '11px', color: '#a0aec0', padding: '4px 10px',
-          display: 'flex', gap: '12px',
+          display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap',
         }}>
           {emptyCount > 0 && <span>∅ {emptyCount} empty</span>}
+          {emptyCount > 0 && canStock && (
+            <ConfirmAction size="small" label="Dispose empty" confirmLabel="Dispose"
+              question={`${emptyCount === 1 ? `Empty bottle #${empties[0].sequence_number} is` : `${emptyCount} empty bottles are`} thrown away?`}
+              onConfirm={async () => { await api.disposeContainersBulk(empties.map(c => c.id)); onChanged?.(); }} />
+          )}
           {disposedCount > 0 && <span>🗑 {disposedCount} disposed</span>}
         </div>
       )}
@@ -298,6 +307,8 @@ const UsageBar = ({
   // Selected dispense unit (defaults to batch.unit, can be a compatible alternative)
   getUsageUnit,
   setUsageUnit,
+  canStock = false,
+  onBottleEmptied,
   isMobile = false,
 }) => {
   // Phone: 40px controls (finger-sized), full-width rows
@@ -365,6 +376,9 @@ const UsageBar = ({
         .filter(c => selectedIds.includes(c.id))
         .reduce((sum, c) => sum + extractQty(c), 0)
     : (selectedContainer ? extractQty(selectedContainer) : available);
+
+  // The one bottle meant by the form, if it is clear which
+  const oneBottle = selectedContainer || (usableContainers.length === 1 ? usableContainers[0] : null);
 
   // Backward-compat alias used in existing JSX below:
   const selectedId = selectedValue;
@@ -646,6 +660,13 @@ const groupedOptions = usableContainers.reduce((acc, c) => {
         </div>
       </div>
 
+      {canStock && oneBottle && (
+        <div>
+          <EmptyBottleAction key={oneBottle.id} id={oneBottle.id} number={oneBottle.sequence_number} quantity={extractQty(oneBottle)} unit={batch.unit}
+            size="small" onDone={(text) => onBottleEmptied?.(batch.id, text)} />
+        </div>
+      )}
+
       {/* Visible text, not a tooltip: phones have no hover */}
       {hasMultipleContainers && !success && !error && (
         <div style={{ paddingLeft: '4px', fontSize: '12px', color: mustChooseContainer && !selectedId ? '#c05621' : '#718096' }}>
@@ -671,7 +692,7 @@ const groupedOptions = usableContainers.reduce((acc, c) => {
 // ==================== BATCH EXPANDED CARD ====================
 
 const BatchExpandedCard = ({
-  batch, reagent, rooms, canEdit, canDeleteBatch,
+  batch, reagent, rooms, canEdit, canDeleteBatch, canStock, onBottleEmptied,
   containers, containersLoading, loadContainers, splitBatch,
   onPlaceContainer, onMoveContainer,
   getUsageInput, setUsageQuantity, handleQuantityUse, adjustQuantityByPack,
@@ -687,9 +708,13 @@ const BatchExpandedCard = ({
     if (loadContainers) loadContainers(batch.id);
   }, [batch.id, loadContainers]);
 
+  const bottlesChanged = () => { if (loadContainers) loadContainers(batch.id); if (onRefresh) onRefresh(); };
+
   const batchContainers = containers || [];
-  const containerCount = batch.container_count || batchContainers.length;
-  const openedCount = batch.opened_count || batchContainers.filter(c => c.is_opened).length;
+  // Bottles in use: used-up and thrown-away ones were opened too, but do not count
+  const inUse = batchContainers.filter(c => getStatus(c) !== 'empty' && getStatus(c) !== 'disposed');
+  const containerCount = batch.container_count ?? inUse.length;
+  const openedCount = batch.opened_count ?? inUse.filter(c => c.is_opened).length;
 
   return (
     <div style={{
@@ -723,6 +748,7 @@ const BatchExpandedCard = ({
             batch={batch} containers={batchContainers} loading={containersLoading}
             onSplit={splitBatch} onRefresh={onRefresh}
             onPlaceContainer={onPlaceContainer} onMoveContainer={onMoveContainer}
+            canStock={canStock} onChanged={bottlesChanged}
             isMobile={isMobile}
           />
         </div>
@@ -740,6 +766,7 @@ const BatchExpandedCard = ({
           usageLoading={usageLoading} usageSuccess={usageSuccess} usageError={usageError}
           usageContainer={usageContainer} setUsageContainer={setUsageContainer}
           getUsageUnit={getUsageUnit} setUsageUnit={setUsageUnit}
+          canStock={canStock} onBottleEmptied={onBottleEmptied}
           isMobile={isMobile}
         />
         <div style={{ display: 'flex', gap: '6px', flexShrink: 0, flexWrap: 'wrap', ...(isMobile ? { width: '100%' } : {}) }}>

@@ -12,6 +12,8 @@ import Badge from './Badge';
 import Button from './Button';
 import Select from './Select';
 import Input from './Input';
+import EmptyBottlesReport from './EmptyBottlesReport';
+import { exportReportFile } from '../utils/exportReport';
 import PlaceBatchModal from './PlaceBatchModal';
 import { canActOnStock } from './labels/permissions';
 
@@ -23,7 +25,7 @@ const ALLOWED_SORT_FIELDS = new Set([
   'expiry_date', 'supplier', 'manufacturer', 'received_date',
   'status', 'created_at', 'updated_at', 'days_until_expiry',
   'expiration_status',
-  'container_count', 'opened_count', 'placed_count', 'unplaced_count',
+  'container_count', 'opened_count', 'placed_count', 'unplaced_count', 'empty_count',
   'location_summary', 'room_names',
   'used_quantity', 'last_used_at',
 ]);
@@ -37,10 +39,6 @@ const DEPLETED_COLUMNS = [
 const BATCH_STATUSES = ['available', 'low_stock', 'in_use', 'expired', 'depleted'];
 const EXPIRY_STATES = ['ok', 'warning', 'critical', 'expired', 'unknown'];
 
-// API base — у тебя в проекте обычно через relative paths и proxy/CRA.
-// Если в api.js есть getBaseURL — лучше использовать его.
-const API_BASE = '/api/v1';
-
 // ==================== UTILITIES ====================
 
 const useDebounce = (value, delay) => {
@@ -50,34 +48,6 @@ const useDebounce = (value, delay) => {
     return () => clearTimeout(timer);
   }, [value, delay]);
   return debouncedValue;
-};
-
-/** Достаёт JWT так же, как это делает api.js (LIMS использует localStorage). */
-const getAuthToken = () => {
-  try {
-    return localStorage.getItem('lims_token') || localStorage.getItem('token') || '';
-  } catch {
-    return '';
-  }
-};
-
-/** Извлекает имя файла из Content-Disposition или генерирует фолбэк. */
-const filenameFromHeaders = (response, fallback) => {
-  const cd = response.headers.get('Content-Disposition') || '';
-  const match = cd.match(/filename\*?=(?:UTF-8'')?"?([^"';]+)"?/i);
-  return match ? decodeURIComponent(match[1]) : fallback;
-};
-
-/** Скачивает blob как файл. */
-const downloadBlob = (blob, filename) => {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 };
 
 // ==================== COMPONENT ====================
@@ -128,6 +98,7 @@ const Reports = ({ user }) => {
     { value: 'expired', label: '❌ Expired', description: 'Batches that have expired' },
     { value: 'all_batches', label: '📋 All Batches', description: 'Active batches (excludes depleted)' },
     { value: 'depleted', label: '📦 Depleted', description: 'Fully consumed batches — archive / history' },
+    { value: 'empty_bottles', label: '∅ Empty Bottles', description: 'Used-up bottles, also of batches that are still in use' },
     { value: 'unplaced', label: '📍 Unplaced', description: 'Batches with containers not assigned to a storage position' },
     { value: 'custom', label: '🔧 Custom', description: 'Build your own report with filters' },
   ];
@@ -162,10 +133,11 @@ const Reports = ({ user }) => {
     { field: 'unit', label: 'Unit', data_type: 'text', operators: ['eq', 'ne'], values: null },
     { field: 'location_summary', label: 'Location', data_type: 'text', operators: ['eq', 'like', 'is_null', 'is_not_null'], values: null },
     { field: 'room_names', label: 'Rooms', data_type: 'text', operators: ['like', 'is_null', 'is_not_null'], values: null },
-    { field: 'container_count', label: 'Containers (total)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
+    { field: 'container_count', label: 'Containers (in use)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
     { field: 'opened_count', label: 'Containers (opened)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
     { field: 'placed_count', label: 'Containers (placed)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
     { field: 'unplaced_count', label: 'Containers (unplaced)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
+    { field: 'empty_count', label: 'Containers (empty)', data_type: 'number', operators: ['eq', 'gt', 'gte', 'lt', 'lte'], values: null },
     { field: 'supplier', label: 'Supplier', data_type: 'text', operators: ['eq', 'like'], values: null },
     { field: 'days_until_expiry', label: 'Days Until Expiry', data_type: 'number', operators: ['gt', 'gte', 'lt', 'lte'], values: null },
     { field: 'manufacturer', label: 'Manufacturer', data_type: 'text', operators: ['eq', 'like'], values: null },
@@ -190,6 +162,7 @@ const Reports = ({ user }) => {
     { field: 'opened_count', label: 'Opened', data_type: 'number', visible: false, sortable: true },
     { field: 'placed_count', label: 'Placed', data_type: 'number', visible: false, sortable: true },
     { field: 'unplaced_count', label: 'Unplaced', data_type: 'number', visible: false, sortable: true },
+    { field: 'empty_count', label: 'Empty', data_type: 'number', visible: false, sortable: true },
     { field: 'supplier', label: 'Supplier', data_type: 'text', visible: false, sortable: true },
     { field: 'manufacturer', label: 'Manufacturer', data_type: 'text', visible: false, sortable: true },
     { field: 'cat_number', label: 'Cat #', data_type: 'text', visible: false, sortable: true },
@@ -257,6 +230,7 @@ const Reports = ({ user }) => {
 
   // quiet: keep the table on screen (and the scroll position) while it reloads
   const loadReport = useCallback(async ({ quiet = false } = {}) => {
+    if (activeReport === 'empty_bottles') return; // has its own component
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -386,11 +360,6 @@ const Reports = ({ user }) => {
       return;
     }
 
-    const expectedMime = format === 'xlsx'
-      ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-      : 'text/csv';
-    const fallbackName = `report_${activeReport}_${new Date().toISOString().split('T')[0]}.${format}`;
-
     setExporting(true);
     try {
       const presetParams = {};
@@ -415,35 +384,7 @@ const Reports = ({ user }) => {
         })),
       };
 
-      const token = getAuthToken();
-      const response = await fetch(`${API_BASE}/reports/export`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify(body),
-      });
-
-      if (!response.ok) {
-        // Пробуем достать текст ошибки (часто JSON, иногда text)
-        let detail = '';
-        try { detail = await response.text(); } catch (_) {}
-        throw new Error(`Export failed: ${response.status} ${detail.slice(0, 200)}`);
-      }
-
-      // Защита от подмены ответа на HTML (SPA-fallback и т.п.)
-      const ct = (response.headers.get('Content-Type') || '').toLowerCase();
-      if (ct.includes('text/html')) {
-        throw new Error('Server returned HTML instead of file. Check auth/routing.');
-      }
-      if (!ct.includes(expectedMime) && !ct.includes('octet-stream')) {
-        console.warn(`Unexpected Content-Type: ${ct}, expected ${expectedMime}`);
-      }
-
-      const blob = await response.blob();
-      const filename = filenameFromHeaders(response, fallbackName);
-      downloadBlob(blob, filename);
+      await exportReportFile(body);
     } catch (err) {
       console.error(`${format.toUpperCase()} export failed:`, err);
       alert('Export failed: ' + (err.message || 'Unknown error'));
@@ -570,7 +511,8 @@ const Reports = ({ user }) => {
       case 'container_count':
       case 'opened_count':
       case 'placed_count':
-      case 'unplaced_count': {
+      case 'unplaced_count':
+      case 'empty_count': {
         const n = value ?? 0;
         if (n === 0 && field !== 'container_count') {
           return <span style={{ color: '#a0aec0' }}>0</span>;
@@ -621,6 +563,8 @@ const Reports = ({ user }) => {
 
   // ==================== RENDER ====================
 
+  const bottles = activeReport === 'empty_bottles';
+
   return (
     <div style={{
       padding: '1.5rem', marginTop: '70px',
@@ -633,7 +577,7 @@ const Reports = ({ user }) => {
         boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
       }}>
         <h2 style={{ margin: 0, fontSize: '1.5rem', color: '#2d3748' }}>📊 Reports</h2>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+        {!bottles && <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <Button
             variant={showFiltersPanel ? 'primary' : 'secondary'}
             onClick={() => setShowFiltersPanel(!showFiltersPanel)}
@@ -661,7 +605,7 @@ const Reports = ({ user }) => {
           >
             {exporting ? '⏳' : '📊'} XLSX
           </Button>
-        </div>
+        </div>}
       </div>
 
       <div style={{
@@ -685,6 +629,9 @@ const Reports = ({ user }) => {
         ))}
       </div>
 
+      {bottles && <EmptyBottlesReport user={user} />}
+
+      {!bottles && <>
       {showFiltersPanel && (
         <div style={{
           backgroundColor: '#fff', padding: '1rem', borderRadius: '8px',
@@ -937,6 +884,8 @@ const Reports = ({ user }) => {
           <Button variant="secondary" onClick={() => setPage(totalPages)} disabled={page >= totalPages}>⏭️</Button>
         </div>
       )}
+
+      </>}
 
       {placing && (
         <PlaceBatchModal

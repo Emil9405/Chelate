@@ -23,7 +23,7 @@ const ALLOWED_SORT_FIELDS: &[&str] = &[
     "expiry_date", "supplier", "manufacturer", "received_date",
     "status", "created_at", "updated_at", "days_until_expiry",
     "expiration_status",
-    "container_count", "opened_count", "placed_count", "unplaced_count",
+    "container_count", "opened_count", "placed_count", "unplaced_count", "empty_count",
     "location_summary", "room_names",
     "used_quantity", "last_used_at",
 ];
@@ -36,7 +36,7 @@ fn validate_sort_field(field: &str) -> Option<&'static str> {
 
 use crate::query_builders::utils::escape_like_value as escape_like_pattern;
 
-fn escape_csv_field(field: &str) -> String {
+pub(crate) fn escape_csv_field(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -74,6 +74,8 @@ pub struct BatchReportRow {
     pub opened_count: i64,
     pub placed_count: i64,
     pub unplaced_count: i64,
+    /// Used-up bottles not thrown away yet. All other counts are bottles in use.
+    pub empty_count: i64,
     pub location_summary: Option<String>,
     pub room_names: Option<String>,
     /// How much of the batch was actually consumed: the sum of its write-offs
@@ -294,11 +296,11 @@ const BASE_REPORT_QUERY: &str = r#"
     WITH container_stats AS (
         SELECT
             bc.batch_id,
-            COUNT(DISTINCT bc.id) as container_count,
-            SUM(CASE WHEN bc.is_opened = 1 THEN 1 ELSE 0 END) as opened_count,
-            SUM(CASE WHEN bp.id IS NOT NULL THEN 1 ELSE 0 END) as placed_count,
-            -- bottles still in use, and how many of those have no shelf
-            SUM(CASE WHEN bc.status != 'empty' THEN 1 ELSE 0 END) as active_count,
+            -- every count is of bottles still in use; used-up ones are counted apart
+            SUM(CASE WHEN bc.status != 'empty' THEN 1 ELSE 0 END) as container_count,
+            SUM(CASE WHEN bc.status = 'empty' THEN 1 ELSE 0 END) as empty_count,
+            SUM(CASE WHEN bc.status != 'empty' AND bc.is_opened = 1 THEN 1 ELSE 0 END) as opened_count,
+            SUM(CASE WHEN bc.status != 'empty' AND bp.id IS NOT NULL THEN 1 ELSE 0 END) as placed_count,
             SUM(CASE WHEN bc.status != 'empty' AND bp.id IS NULL THEN 1 ELSE 0 END) as active_unplaced,
             -- emptied bottles may still have a placement row: they don't
             -- put the batch in that room any more (NULLs are skipped)
@@ -334,6 +336,7 @@ const BASE_REPORT_QUERY: &str = r#"
             COALESCE(cs.container_count, 0) as container_count,
             COALESCE(cs.opened_count, 0) as opened_count,
             COALESCE(cs.placed_count, 0) as placed_count,
+            COALESCE(cs.empty_count, 0) as empty_count,
             -- Bottles that still need a shelf. A batch never split into bottles
             -- is not on any shelf at all: it counts as its number of packs
             -- (1 without a pack size), so it shows up in the Unplaced report.
@@ -414,6 +417,12 @@ pub async fn get_report_presets(
             description: "Batches with containers not yet assigned to a storage position".to_string(),
             default_params: serde_json::json!({}),
         },
+        AvailablePreset {
+            id: crate::empty_bottles::PRESET.to_string(),
+            name: "Empty Bottles".to_string(),
+            description: "Used-up bottles, also of batches that are still in use".to_string(),
+            default_params: serde_json::json!({ "state": "empty" }),
+        },
     ];
 
     Ok(HttpResponse::Ok().json(ApiResponse::success(presets)))
@@ -465,10 +474,11 @@ pub async fn get_report_fields(
         // Where it is
         field("room_names", "Rooms", "text", &["like", "is_null", "is_not_null"], None),
         field("location_summary", "Location", "text", TEXT_OPTIONAL, None),
-        field("container_count", "Containers (total)", "number", NUMBER, None),
+        field("container_count", "Containers (in use)", "number", NUMBER, None),
         field("opened_count", "Containers (opened)", "number", NUMBER, None),
         field("placed_count", "Containers (placed)", "number", NUMBER, None),
         field("unplaced_count", "Containers (unplaced)", "number", NUMBER, None),
+        field("empty_count", "Containers (empty)", "number", NUMBER, None),
     ];
 
     Ok(HttpResponse::Ok().json(ApiResponse::success(fields)))
@@ -486,6 +496,9 @@ pub async fn generate_report(
     request: web::Json<GenerateReportRequest>,
     _http_request: HttpRequest,
 ) -> ApiResult<HttpResponse> {
+    if request.preset.as_deref() == Some(crate::empty_bottles::PRESET) {
+        return crate::empty_bottles::generate(&app_state.db_pool, &request).await;
+    }
     let config = build_report_config(&request);
     let whitelist = FieldWhitelist::for_reports();
 
@@ -611,6 +624,9 @@ pub async fn export_report(
     request: web::Json<GenerateReportRequest>,
     _http_request: HttpRequest,
 ) -> ApiResult<HttpResponse> {
+    if request.preset.as_deref() == Some(crate::empty_bottles::PRESET) {
+        return crate::empty_bottles::export(&app_state.db_pool, &request).await;
+    }
     let format = request.format.as_deref()
         .map(|s| s.to_lowercase())
         .unwrap_or_else(|| "csv".to_string());
@@ -630,12 +646,12 @@ fn build_csv_response(config: &ReportConfig, data: &[BatchReportRow]) -> HttpRes
     csv_content.push('\u{FEFF}'); // BOM для Excel
     csv_content.push_str(
         "ID,Reagent,Batch Number,Quantity,Unit,Remaining %,Used,Initial Qty,Last Used,Expiry Date,Days Left,Status,\
-         Containers,Opened,Placed,Unplaced,Location,Rooms,Supplier,Manufacturer,Notes\r\n"
+         Containers,Opened,Placed,Unplaced,Empty,Location,Rooms,Supplier,Manufacturer,Notes\r\n"
     );
 
     for row in data {
         csv_content.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
             escape_csv_field(&row.id),
             escape_csv_field(&row.reagent_name),
             escape_csv_field(&row.batch_number),
@@ -652,6 +668,7 @@ fn build_csv_response(config: &ReportConfig, data: &[BatchReportRow]) -> HttpRes
             row.opened_count,
             row.placed_count,
             row.unplaced_count,
+            row.empty_count,
             escape_csv_field(row.location_summary.as_deref().unwrap_or("")),
             escape_csv_field(row.room_names.as_deref().unwrap_or("")),
             escape_csv_field(row.supplier.as_deref().unwrap_or("")),
@@ -699,7 +716,7 @@ fn build_xlsx_response(
     let headers = [
         "ID", "Reagent", "Batch Number", "Quantity", "Unit", "Remaining %",
         "Used", "Initial Qty", "Last Used", "Expiry Date",
-        "Days Left", "Status", "Containers", "Opened", "Placed", "Unplaced",
+        "Days Left", "Status", "Containers", "Opened", "Placed", "Unplaced", "Empty",
         "Location", "Rooms", "Supplier", "Manufacturer", "Notes",
     ];
 
@@ -750,11 +767,12 @@ fn build_xlsx_response(
         ws.write_number(r, 13, row.opened_count as f64).ok();
         ws.write_number(r, 14, row.placed_count as f64).ok();
         ws.write_number(r, 15, row.unplaced_count as f64).ok();
-        ws.write_string(r, 16, row.location_summary.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 17, row.room_names.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 18, row.supplier.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 19, row.manufacturer.as_deref().unwrap_or("")).ok();
-        ws.write_string(r, 20, row.notes.as_deref().unwrap_or("")).ok();
+        ws.write_number(r, 16, row.empty_count as f64).ok();
+        ws.write_string(r, 17, row.location_summary.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 18, row.room_names.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 19, row.supplier.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 20, row.manufacturer.as_deref().unwrap_or("")).ok();
+        ws.write_string(r, 21, row.notes.as_deref().unwrap_or("")).ok();
     }
 
     // Закрепляем шапку и автоширина колонок

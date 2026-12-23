@@ -334,6 +334,17 @@ const handleQuantityUse = useCallback(async (batch, expiredOpts = null) => {
       setUsageLoading(prev => ({ ...prev, [batch.id]: false }));
     }
   }, [reagentId, usageInputs, usageContainer, containersMap, loadBatches, loadContainers, onReagentsRefresh]);
+  // After "Bottle is empty": the message is kept here because the card is redrawn
+  const bottleEmptied = (batchId, text) => {
+    setUsageContainer(prev => ({ ...prev, [batchId]: null }));
+    setUsageError(prev => ({ ...prev, [batchId]: '' }));
+    setUsageSuccess(prev => ({ ...prev, [batchId]: text }));
+    loadContainers(batchId);
+    loadBatches();
+    onReagentsRefresh?.();
+    setTimeout(() => setUsageSuccess(prev => ({ ...prev, [batchId]: '' })), 8000);
+  };
+
   const adjustQuantityByPack = (batchId, packSize, direction, available) => {
     const current = parseFloat(getUsageInput(batchId).quantity) || 0;
     let newValue;
@@ -371,7 +382,7 @@ const handleQuantityUse = useCallback(async (batch, expiredOpts = null) => {
     // Usage
     getUsageInput, setUsageQuantity, handleQuantityUse, adjustQuantityByPack,
     usageLoading, usageSuccess, usageError,
-    usageContainer, setUsageContainer,
+    usageContainer, setUsageContainer, bottleEmptied,
   };
 };
 
