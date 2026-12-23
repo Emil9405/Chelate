@@ -11,7 +11,11 @@ import { api } from '../services/api';
 
 const MAX_BOTTLES = 1000; // server limit for one split
 
-const needsShelf = (c) => c.status !== 'empty' && c.status !== 'disposed' && !c.position_id && !c.placement_id;
+// The server calls the field container_status. Emptied bottles stay where they were and need no shelf.
+const needsShelf = (c) => {
+  const status = c.container_status ?? c.status;
+  return status !== 'empty' && status !== 'disposed' && !c.position_id && !c.placement_id;
+};
 
 /** Same rounding as the server: a rest smaller than the arithmetic error is no bottle */
 export const bottleCount = (quantity, size) => (
