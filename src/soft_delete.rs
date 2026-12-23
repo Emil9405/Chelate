@@ -868,12 +868,18 @@ pub async fn restore_reagent(
     .bind(user_id).bind(reagent_id)
     .execute(pool).await?;
 
-    // 3. Вернуть контейнеры из disposed → sealed
+    // 3. Вернуть контейнеры из disposed (full / partial / empty by quantity)
     //    (только те, что были disposed при удалении реагента)
     sqlx::query(
-        "UPDATE batch_containers SET status = 'sealed', updated_at = datetime('now') \
+        // A used-up bottle comes back as empty, and one thrown away before stays disposed
+        "UPDATE batch_containers SET status = CASE \
+            WHEN quantity <= 0.001 THEN 'empty' \
+            WHEN ABS(quantity - original_quantity) < 0.001 THEN 'full' \
+            ELSE 'partial' END, updated_at = datetime('now') \
          WHERE batch_id IN (SELECT id FROM batches WHERE reagent_id = ?) \
-         AND status = 'disposed'"
+         AND status = 'disposed' \
+         AND NOT EXISTS (SELECT 1 FROM container_events e \
+                         WHERE e.container_id = batch_containers.id AND e.event_type = 'disposed')"
     )
     .bind(reagent_id)
     .execute(pool).await?;

@@ -5,6 +5,8 @@ import React, { useState } from 'react';
 import { api } from '../../services/api';
 import Button from '../Button';
 import BottleHistory from './BottleHistory';
+import ConfirmAction from '../ConfirmAction';
+import EmptyBottleAction from '../EmptyBottleAction';
 
 const fmtQty = (q) => String(Math.round(Number(q) * 1000) / 1000);
 const fmtDate = (v) => (v ? new Date(v).toLocaleDateString('ru-RU') : '—');
@@ -145,6 +147,21 @@ const BottleCard = ({ c, canAct, onChanged, onMove, onScanShelf, historyKey = 0 
           <Button variant="secondary" onClick={onMove} style={{ height: '44px' }}>
             {c.position_id ? 'Move to another shelf' : 'Place on a shelf'}
           </Button>
+          <EmptyBottleAction id={c.container_id} number={c.sequence_number} quantity={c.quantity} unit={c.unit} source="scan"
+            style={{ height: '44px', width: '100%' }}
+            onDone={async (text) => { await onChanged(); setMsg({ text }); }} />
+        </div>
+      )}
+
+      {canAct && c.container_status === 'empty' && (
+        <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid #e2e8f0' }}>
+          <ConfirmAction label="Dispose: thrown away" confirmLabel="Dispose" style={{ height: '44px', width: '100%' }}
+            question={`Bottle #${c.sequence_number} is thrown away? It leaves its shelf; its history stays.`}
+            onConfirm={async () => {
+              await api.disposeContainer(c.container_id);
+              await onChanged();
+              setMsg({ text: `Bottle #${c.sequence_number} disposed` });
+            }} />
         </div>
       )}
 

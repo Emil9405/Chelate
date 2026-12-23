@@ -106,7 +106,7 @@ async fn next_sequence(pool: &sqlx::SqlitePool, batch_id: &str) -> ApiResult<i64
     Ok(result.0 + 1)
 }
 
-/// Container stats for a batch
+/// Bottles of a batch: `empty_count` apart, everything else counts bottles in use
 async fn get_container_stats(pool: &sqlx::SqlitePool, batch_id: &str) -> ApiResult<ContainerStats> {
     #[derive(sqlx::FromRow)]
     struct RawStats {
@@ -118,13 +118,13 @@ async fn get_container_stats(pool: &sqlx::SqlitePool, batch_id: &str) -> ApiResu
 
     let stats: RawStats = sqlx::query_as(
         r#"SELECT
-            COUNT(*) as container_count,
-            SUM(CASE WHEN bc.is_opened = 1 THEN 1 ELSE 0 END) as opened_count,
-            SUM(CASE WHEN bc.status = 'empty' THEN 1 ELSE 0 END) as empty_count,
-            SUM(CASE WHEN bp.id IS NOT NULL THEN 1 ELSE 0 END) as placed_count
+            COALESCE(SUM(bc.status != 'empty'), 0) as container_count,
+            COALESCE(SUM(bc.status != 'empty' AND bc.is_opened = 1), 0) as opened_count,
+            COALESCE(SUM(bc.status = 'empty'), 0) as empty_count,
+            COALESCE(SUM(bc.status != 'empty' AND bp.id IS NOT NULL), 0) as placed_count
         FROM batch_containers bc
         LEFT JOIN batch_placements bp ON bp.container_id = bc.id
-        WHERE bc.batch_id = ?"#
+        WHERE bc.batch_id = ? AND bc.status != 'disposed'"#
     )
     .bind(batch_id)
     .fetch_one(pool)
@@ -144,6 +144,33 @@ async fn get_container_stats(pool: &sqlx::SqlitePool, batch_id: &str) -> ApiResu
 
 /// Update batches.location from actual placements (room → zone → position)
 pub(crate) async fn sync_batch_location(pool: &sqlx::SqlitePool, batch_id: &str) -> ApiResult<()> {
+    sync_batch_location_on(&mut *pool.acquire().await?, batch_id).await
+}
+
+/// One-time repair at startup: `batches.location` still named the shelf of bottles that were
+/// used up before write-offs kept it in step. Only batches with such a bottle are touched.
+pub async fn repair_batch_locations(pool: &sqlx::SqlitePool) -> ApiResult<u64> {
+    let ids: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT b.id, b.location FROM batches b \
+         JOIN batch_containers bc ON bc.batch_id = b.id AND bc.status = 'empty' \
+         JOIN batch_placements bp ON bp.container_id = bc.id \
+         WHERE b.deleted_at IS NULL AND b.location IS NOT NULL"
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut changed = 0;
+    for (id, before) in ids {
+        let mut tx = pool.begin().await?;
+        sync_batch_location_on(&mut tx, &id).await?;
+        let after: Option<String> = sqlx::query_scalar("SELECT location FROM batches WHERE id = ?")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        // unchanged: leave updated_at alone
+        if after == before { tx.rollback().await?; } else { tx.commit().await?; changed += 1; }
+    }
+    Ok(changed)
+}
+
+pub(crate) async fn sync_batch_location_on(conn: &mut sqlx::SqliteConnection, batch_id: &str) -> ApiResult<()> {
     let result: Option<(String,)> = sqlx::query_as(
         r#"SELECT GROUP_CONCAT(DISTINCT r.name || ' / ' || sz.name || ' / ' || sp.name)
         FROM batch_containers bc
@@ -154,14 +181,14 @@ pub(crate) async fn sync_batch_location(pool: &sqlx::SqlitePool, batch_id: &str)
         WHERE bc.batch_id = ? AND bc.status NOT IN ('disposed', 'empty')"#
     )
     .bind(batch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     let location = result.and_then(|r| if r.0.is_empty() { None } else { Some(r.0) });
     sqlx::query("UPDATE batches SET location = ?, updated_at = datetime('now') WHERE id = ?")
         .bind(&location)
         .bind(batch_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
@@ -728,6 +755,56 @@ pub async fn use_from_container(
 
 // ==================== DISPOSE EMPTY CONTAINER ====================
 
+/// Throws one empty bottle away: off its shelf, journaled, and the batch becomes depleted
+/// when nothing is left in it.
+async fn dispose_on(conn: &mut sqlx::SqliteConnection, container: &BatchContainer, user_id: &str) -> ApiResult<()> {
+    use crate::container_history::{event, record_event, source, NewEvent};
+    let now = Utc::now();
+
+    // The write comes first and repeats the checks: nobody can refill or dispose in between
+    let done = sqlx::query(
+        "UPDATE batch_containers SET status = 'disposed', updated_at = ? \
+         WHERE id = ? AND status != 'disposed' AND quantity <= 0.001"
+    )
+    .bind(now)
+    .bind(&container.id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if done == 0 {
+        return Err(ApiError::bad_request("The bottle was changed meanwhile. Refresh and try again."));
+    }
+
+    let from: Option<String> = sqlx::query_scalar("SELECT position_id FROM batch_placements WHERE container_id = ?")
+        .bind(&container.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM batch_placements WHERE container_id = ?")
+        .bind(&container.id)
+        .execute(&mut *conn)
+        .await?;
+    let mut ev = NewEvent::new(&container.id, event::DISPOSED, source::WEB, Some(user_id));
+    ev.from_position = from.as_deref();
+    record_event(&mut *conn, &ev).await?;
+
+    let left: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0.0) FROM batch_containers WHERE batch_id = ? AND status != 'disposed'"
+    )
+    .bind(&container.batch_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if left <= 0.001 {
+        sqlx::query(
+            "UPDATE batches SET quantity = 0, status = 'depleted', updated_at = ? WHERE id = ? AND status != 'depleted'"
+        )
+        .bind(now)
+        .bind(&container.batch_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn dispose_container(
     app_state: web::Data<Arc<AppState>>,
     path: web::Path<String>,
@@ -735,10 +812,10 @@ pub async fn dispose_container(
 ) -> ApiResult<HttpResponse> {
     let container_id = path.into_inner();
     let claims = get_current_user(&http_request)?;
-    let now = Utc::now();
-
     let container = get_container_or_404(&app_state.db_pool, &container_id).await?;
-
+    if container.status == "disposed" {
+        return Err(ApiError::bad_request("This bottle is already disposed"));
+    }
     if container.quantity > 0.001 {
         return Err(ApiError::bad_request(&format!(
             "Container still has {:.2} remaining. Use or empty it before disposing.",
@@ -746,85 +823,130 @@ pub async fn dispose_container(
         )));
     }
 
-    // Remove placement if exists
-  // Wrap dispose + batch-status sync in a single transaction so we never
-    // leave the batch in an inconsistent state.
     let mut tx = app_state.db_pool.begin().await?;
-
-    // Remove placement if exists, and journal the disposal with its last place
-    let from: Option<String> = sqlx::query_scalar(
-        "SELECT position_id FROM batch_placements WHERE container_id = ?"
-    )
-    .bind(&container_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM batch_placements WHERE container_id = ?")
-        .bind(&container_id)
-        .execute(&mut *tx)
-        .await?;
-    {
-        use crate::container_history::{event, record_event, source, NewEvent};
-        let mut ev = NewEvent::new(&container_id, event::DISPOSED, source::WEB, Some(&claims.sub));
-        ev.from_position = from.as_deref();
-        record_event(&mut tx, &ev).await?;
-    }
-
-    // Mark as disposed
-    sqlx::query("UPDATE batch_containers SET status = 'disposed', updated_at = ? WHERE id = ?")
-        .bind(&now)
-        .bind(&container_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // === Sync batch status ===
-    // After disposal, check whether any active (non-disposed, non-empty) containers remain.
-    // If none AND the batch quantity is effectively zero, transition the batch to 'depleted'
-    // so it appears in the Depleted Batches Report immediately.
-    let remaining_active: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM batch_containers
-           WHERE batch_id = ? AND status NOT IN ('disposed', 'empty')"#
-    )
-    .bind(&container.batch_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if remaining_active == 0 {
-        // Recompute total physical quantity from surviving containers.
-        let physical_qty: f64 = sqlx::query_scalar(
-            r#"SELECT COALESCE(SUM(quantity), 0.0) FROM batch_containers
-               WHERE batch_id = ? AND status NOT IN ('disposed')"#
-        )
-        .bind(&container.batch_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if physical_qty <= 0.001 {
-            sqlx::query(
-                r#"UPDATE batches
-                   SET quantity = 0, status = 'depleted', updated_at = ?
-                   WHERE id = ? AND status != 'depleted'"#
-            )
-            .bind(&now)
-            .bind(&container.batch_id)
-            .execute(&mut *tx)
-            .await?;
-
-            info!(
-                "📦 Batch {} auto-transitioned to 'depleted' after last container disposal",
-                container.batch_id
-            );
-        }
-    }
-
+    dispose_on(&mut tx, &container, &claims.sub).await?;
     tx.commit().await?;
 
+    crate::audit::audit(
+        &app_state.db_pool, &claims.sub, "dispose_container", "container", &container_id,
+        &format!("Empty bottle #{} disposed", container.sequence_number), &http_request,
+    ).await;
     info!("🗑️ Container #{} disposed", container.sequence_number);
 
     Ok(HttpResponse::Ok().json(ApiResponse::<()>::success_with_message(
         (),
         "Empty container disposed".to_string(),
     )))
-}  
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkDisposeRequest {
+    pub container_ids: Vec<String>,
+}
+
+/// POST /containers/dispose-bulk: throws away the empty bottles of the list. Bottles that are
+/// not empty or already gone are left as they are and counted as skipped.
+pub async fn dispose_containers_bulk(
+    app_state: web::Data<Arc<AppState>>,
+    request: web::Json<BulkDisposeRequest>,
+    http_request: HttpRequest,
+) -> ApiResult<HttpResponse> {
+    let claims = get_current_user(&http_request)?;
+    if request.container_ids.is_empty() || request.container_ids.len() > 1000 {
+        return Err(ApiError::bad_request("Select between 1 and 1000 bottles"));
+    }
+    let mut tx = app_state.db_pool.begin().await?;
+    let (mut disposed, mut skipped) = (0i64, 0i64);
+    for id in &request.container_ids {
+        let c: Option<BatchContainer> = sqlx::query_as(
+            "SELECT * FROM batch_containers WHERE id = ? AND status = 'empty' AND quantity <= 0.001"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match c {
+            Some(c) => { dispose_on(&mut tx, &c, &claims.sub).await?; disposed += 1; }
+            None => skipped += 1,
+        }
+    }
+    tx.commit().await?;
+    if disposed > 0 {
+        crate::audit::audit(
+            &app_state.db_pool, &claims.sub, "dispose_container", "container", &request.container_ids[0],
+            &format!("{} empty bottles disposed", disposed), &http_request,
+        ).await;
+    }
+    Ok(HttpResponse::Ok().json(ApiResponse::success(
+        serde_json::json!({ "disposed": disposed, "skipped": skipped }),
+    )))
+}
+
+// ==================== BOTTLE IS EMPTY ====================
+
+#[derive(Debug, Deserialize)]
+pub struct EmptyContainerRequest {
+    /// "scan" when done from the Scan page (bottle history)
+    pub source: Option<String>,
+}
+
+/// POST /containers/{id}/empty: the bottle is physically empty although the record says
+/// something is left. Writes the remainder off as a loss, not as ordinary use.
+pub async fn empty_container(
+    app_state: web::Data<Arc<AppState>>,
+    path: web::Path<String>,
+    request: web::Json<EmptyContainerRequest>,
+    http_request: HttpRequest,
+) -> ApiResult<HttpResponse> {
+    let container_id = path.into_inner();
+    let claims = get_current_user(&http_request)?;
+
+    let mut tx = app_state.db_pool.begin().await?;
+    // Takes the write lock, so the remainder read next cannot change before it is written off
+    sqlx::query("UPDATE batch_containers SET updated_at = updated_at WHERE id = ?")
+        .bind(&container_id)
+        .execute(&mut *tx)
+        .await?;
+    let container: BatchContainer = sqlx::query_as("SELECT * FROM batch_containers WHERE id = ?")
+        .bind(&container_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Container"))?;
+    if container.status == "empty" || container.status == "disposed" {
+        return Err(ApiError::bad_request(&format!("This bottle is already {}", container.status)));
+    }
+    let reserved_before: f64 = sqlx::query_scalar("SELECT COALESCE(reserved_quantity, 0.0) FROM batches WHERE id = ?")
+        .bind(&container.batch_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let mut req = crate::consumption::ConsumeRequest::new(&container.batch_id, container.quantity, Some(&claims.sub));
+    req.container_id = Some(&container_id);
+    req.purpose = Some(crate::consumption::BOTTLE_EMPTY_PURPOSE);
+    req.source = crate::container_history::client_source(request.source.as_deref());
+    req.bottle_empty = true;
+    let result = crate::consumption::consume_from_batch(&mut tx, req).await?;
+    let reserved_after: f64 = sqlx::query_scalar("SELECT COALESCE(reserved_quantity, 0.0) FROM batches WHERE id = ?")
+        .bind(&container.batch_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    crate::audit::audit_with_changes(
+        &app_state.db_pool, &claims.sub, "use_reagent", "batch", &result.batch_id,
+        &format!("Bottle #{} is empty: {}", container.sequence_number, result.describe(None)),
+        &result.audit_changes(), &http_request,
+    ).await;
+
+    Ok(HttpResponse::Ok().json(ApiResponse::success(serde_json::json!({
+        "container_id": container.id,
+        "written_off": result.quantity_used,
+        "unit": result.unit,
+        "batch_remaining": result.batch_quantity_after,
+        "batch_status": result.status_after,
+        // Part of the loss that experiments were counting on
+        "reserved_lost": ((reserved_before - reserved_after) * 1e6).round() / 1e6,
+    }))))
+}
 
 // ==================== ROOM INVENTORY (updated for containers) ====================
 

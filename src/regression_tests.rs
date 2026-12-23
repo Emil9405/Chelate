@@ -702,3 +702,156 @@ async fn reagent_edit_with_empty_molecular_weight() {
     // still validated
     assert!(edit(serde_json::json!({ "molecular_weight": -1 })).await.is_err());
 }
+
+// ==================== USED-UP BOTTLES OF A BATCH THAT IS STILL IN USE ====================
+
+async fn body(resp: actix_web::HttpResponse) -> serde_json::Value {
+    let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"].clone()
+}
+
+async fn mark_empty(state: &web::Data<Arc<AppState>>, id: &str) -> crate::error::ApiResult<serde_json::Value> {
+    let resp = crate::container_handlers::empty_container(
+        state.clone(), web::Path::from(id.to_string()),
+        web::Json(serde_json::from_value(serde_json::json!({ "source": "scan" })).unwrap()),
+        request_as("u-admin", UserRole::Admin),
+    ).await?;
+    Ok(body(resp).await)
+}
+
+async fn report(state: &web::Data<Arc<AppState>>, req: serde_json::Value) -> serde_json::Value {
+    let r = crate::report_handlers::generate_report(
+        state.clone(), web::Json(serde_json::from_value(req).unwrap()), TestRequest::default().to_http_request(),
+    ).await.unwrap();
+    body(r).await
+}
+
+/// b: 303 g in c1 (3 g left of 100, shelf pa), c2 (100, shelf pb), c3 (100, no shelf), c4 (100, no shelf)
+async fn half_used_batch(pool: &SqlitePool) {
+    add_two_rooms(pool).await;
+    add_batch(pool, "b", 303.0).await;
+    sqlx::query("UPDATE batches SET original_quantity = 400 WHERE id = 'b'").execute(pool).await.unwrap();
+    add_bottles(pool, "b", &[(3.0, 100.0, true), (100.0, 100.0, false), (100.0, 100.0, false), (100.0, 100.0, false)]).await;
+    place(pool, "b-c1", "pa").await;
+    place(pool, "b-c2", "pb").await;
+    crate::container_handlers::sync_batch_location(pool, "b").await.unwrap();
+}
+
+#[actix_rt::test]
+async fn bottle_is_empty_writes_off_the_remainder() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    half_used_batch(pool).await;
+    let loc = || async { sqlx::query_scalar::<_, Option<String>>("SELECT location FROM batches WHERE id = 'b'").fetch_one(pool).await.unwrap().unwrap_or_default() };
+    assert!(loc().await.contains("Lab A"));
+
+    let r = mark_empty(&state, "b-c1").await.unwrap();
+    assert_eq!((r["written_off"].as_f64(), r["batch_remaining"].as_f64()), (Some(3.0), Some(300.0)));
+    assert_eq!(r["batch_status"], "available");
+    assert!(!loc().await.contains("Lab A") && loc().await.contains("Lab B"), "{}", loc().await);
+
+    let (purpose, used): (String, f64) = sqlx::query_as("SELECT purpose, quantity_used FROM usage_logs WHERE batch_id = 'b'").fetch_one(pool).await.unwrap();
+    assert_eq!((purpose.as_str(), used), (crate::consumption::BOTTLE_EMPTY_PURPOSE, 3.0));
+    let events: Vec<(String, Option<f64>, String)> = sqlx::query_as("SELECT event_type, quantity, source FROM container_events WHERE container_id = 'b-c1' AND event_type IN ('used', 'emptied')").fetch_all(pool).await.unwrap();
+    assert_eq!(events, vec![("emptied".to_string(), Some(3.0), "scan".to_string())]);
+    assert!(mark_empty(&state, "b-c1").await.is_err());
+}
+
+#[actix_rt::test]
+async fn an_empty_bottle_is_a_fact_even_when_expired_or_reserved() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    add_batch(pool, "b", 10.0).await;
+    add_bottles(pool, "b", &[(4.0, 10.0, true), (6.0, 10.0, true)]).await;
+    sqlx::query("UPDATE batches SET reserved_quantity = 8, status = 'expired', expiry_date = '2020-01-01T00:00:00+00:00' WHERE id = 'b'").execute(pool).await.unwrap();
+    let r = mark_empty(&state, "b-c1").await.unwrap();
+    assert_eq!((r["reserved_lost"].as_f64(), r["batch_status"].as_str()), (Some(2.0), Some("expired")));
+    let (q, res): (f64, f64) = sqlx::query_as("SELECT quantity, reserved_quantity FROM batches WHERE id = 'b'").fetch_one(pool).await.unwrap();
+    assert_eq!((q, res), (6.0, 6.0));
+    let r = mark_empty(&state, "b-c2").await.unwrap();
+    assert_eq!(r["batch_status"], "depleted");
+}
+
+#[actix_rt::test]
+async fn reports_count_bottles_in_use_and_empty_ones_apart() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    half_used_batch(pool).await;
+    mark_empty(&state, "b-c1").await.unwrap();
+    mark_empty(&state, "b-c3").await.unwrap();
+    let r = report(&state, serde_json::json!({ "preset": "all_batches" })).await;
+    let row = &r["data"][0];
+    let n = |k: &str| row[k].as_i64().unwrap();
+    assert_eq!((n("container_count"), n("placed_count"), n("unplaced_count"), n("opened_count"), n("empty_count")), (2, 1, 1, 0, 2));
+    let r = report(&state, serde_json::json!({ "preset": "all_batches", "filters": [{ "field": "empty_count", "operator": "gt", "value": 1 }] })).await;
+    assert_eq!(r["data"].as_array().unwrap().len(), 1);
+}
+
+#[actix_rt::test]
+async fn empty_bottles_report_and_disposal() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    half_used_batch(pool).await;
+    mark_empty(&state, "b-c1").await.unwrap();
+    // used to the last gram the ordinary way
+    let mut tx = pool.begin().await.unwrap();
+    let mut req = crate::consumption::ConsumeRequest::new("b", 100.0, Some("u-admin"));
+    req.container_id = Some("b-c3");
+    crate::consumption::consume_from_batch(&mut tx, req).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let list = |params: serde_json::Value| { let state = state.clone(); async move {
+        report(&state, serde_json::json!({ "preset": "empty_bottles", "preset_params": params })).await
+    }};
+    let r = list(serde_json::json!({})).await;
+    assert_eq!(r["pagination"]["total"], 2);
+    let rows = r["data"].as_array().unwrap();
+    let c1 = rows.iter().find(|x| x["id"] == "b-c1").unwrap();
+    assert_eq!((c1["written_off"].as_f64(), c1["batch_status"].as_str(), c1["batch_quantity"].as_f64()), (Some(3.0), Some("available"), Some(200.0)));
+    assert!(c1["location"].as_str().unwrap().contains("Lab A"));
+    assert!(rows.iter().find(|x| x["id"] == "b-c3").unwrap()["written_off"].is_null());
+
+    let r = crate::container_handlers::dispose_containers_bulk(
+        state.clone(),
+        web::Json(serde_json::from_value(serde_json::json!({ "container_ids": ["b-c1", "b-c1", "b-c2", "nope"] })).unwrap()),
+        request_as("u-admin", UserRole::Admin),
+    ).await.unwrap();
+    let r = body(r).await;
+    assert_eq!((r["disposed"].as_i64(), r["skipped"].as_i64()), (Some(1), Some(3)));
+    let dispose = |id: &'static str| crate::container_handlers::dispose_container(state.clone(), web::Path::from(id.to_string()), request_as("u-admin", UserRole::Admin));
+    assert!(dispose("b-c1").await.is_err(), "twice");
+    assert!(dispose("b-c2").await.is_err(), "still full");
+
+    let r = list(serde_json::json!({ "state": "disposed" })).await;
+    assert_eq!((r["pagination"]["total"].as_i64(), r["data"][0]["id"].as_str()), (Some(1), Some("b-c1")));
+    assert!(r["data"][0]["location"].as_str().unwrap().contains("Lab A"), "last shelf is kept");
+    assert_eq!(list(serde_json::json!({ "state": "all" })).await["pagination"]["total"], 2);
+    assert_eq!(list(serde_json::json!({ "state": "all", "from": "2099-01-01T00:00:00Z" })).await["pagination"]["total"], 0);
+    assert_eq!(list(serde_json::json!({ "state": "all", "from": "2020-01-01T00:00:00+04:00", "to": "2099-01-01T00:00:00Z" })).await["pagination"]["total"], 2);
+    for f in ["csv", "xlsx"] {
+        let resp = crate::report_handlers::export_report(
+            state.clone(), web::Json(serde_json::from_value(serde_json::json!({ "preset": "empty_bottles", "format": f })).unwrap()),
+            TestRequest::default().to_http_request(),
+        ).await.unwrap();
+        assert!(actix_web::body::to_bytes(resp.into_body()).await.unwrap().len() > 100);
+    }
+
+    // the archive must not bring thrown-away bottles back
+    crate::soft_delete::delete_reagent(pool, "r1", "u-admin").await.unwrap();
+    crate::soft_delete::restore_reagent(pool, "r1", "u-admin").await.unwrap();
+    let st: Vec<(String,)> = sqlx::query_as("SELECT status FROM batch_containers WHERE batch_id = 'b' ORDER BY sequence_number").fetch_all(pool).await.unwrap();
+    assert_eq!(st.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["disposed", "full", "empty", "full"]);
+}
+
+#[actix_rt::test]
+async fn old_batch_locations_are_repaired_once() {
+    let state = setup().await;
+    let pool = &state.db_pool;
+    half_used_batch(pool).await;
+    // the state older versions left behind
+    sqlx::query("UPDATE batch_containers SET quantity = 0, status = 'empty' WHERE id = 'b-c1'").execute(pool).await.unwrap();
+    assert_eq!(crate::container_handlers::repair_batch_locations(pool).await.unwrap(), 1);
+    assert_eq!(crate::container_handlers::repair_batch_locations(pool).await.unwrap(), 0);
+    let loc: String = sqlx::query_scalar("SELECT location FROM batches WHERE id = 'b'").fetch_one(pool).await.unwrap();
+    assert!(loc.contains("Lab B") && !loc.contains("Lab A"));
+}

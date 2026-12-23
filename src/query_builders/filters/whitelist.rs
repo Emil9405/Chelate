@@ -180,7 +180,7 @@ impl FieldWhitelist {
             "manufacturer", "received_date", "status", "notes", "days_until_expiry",
             "expiration_status", "created_at", "updated_at",
             // Container-aware поля (вычисляются из CTE container_stats)
-            "container_count", "opened_count", "placed_count", "unplaced_count",
+            "container_count", "opened_count", "placed_count", "unplaced_count", "empty_count",
             "location_summary", "room_names",
             // Consumption (usage CTE)
             "used_quantity", "last_used_at",

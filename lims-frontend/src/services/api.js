@@ -630,6 +630,24 @@ export const api = {
         });
     },
 
+    // Empty bottles only; the others in the list are skipped -> { disposed, skipped }
+    disposeContainersBulk: async (containerIds) => {
+        const response = await apiCall(`${API_V1_BASE}/containers/dispose-bulk`, {
+            method: 'POST',
+            body: JSON.stringify({ container_ids: containerIds }),
+        });
+        return response?.data || {};
+    },
+
+    // The bottle has run out although the record says something is left
+    emptyContainer: async (containerId, source) => {
+        const response = await apiCall(`${API_V1_BASE}/containers/${containerId}/empty`, {
+            method: 'POST',
+            body: JSON.stringify({ source }),
+        });
+        return response?.data || {};
+    },
+
     placeContainersBulk: async (containerIds, positionId) => {
     return await apiCall(`${API_V1_BASE}/containers/place-bulk`, {
         method: 'POST',

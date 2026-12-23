@@ -58,6 +58,7 @@ mod location_labels;
 mod supplier_codes;
 mod supplier_intake;
 mod app_settings;
+mod empty_bottles;
 mod equipment_files;
 mod reagent_stock;
 mod routes;

@@ -42,7 +42,7 @@ export const describeEvent = (e) => {
       const left = e.quantity_after != null ? ` — ${fmtQty(e.quantity_after)} ${unit} left` : '';
       return `Used ${fmtQty(e.quantity)} ${unit}${left}`;
     }
-    case 'emptied': return 'Emptied';
+    case 'emptied': return e.quantity > 0 ? `Empty, ${fmtQty(e.quantity)} ${unit} still on record written off` : 'Emptied';
     case 'disposed': return `Disposed${e.from_location ? ` (was at ${e.from_location})` : ''}`;
     case 'seen': return `Checked in inventory at ${e.to_location || '?'}`;
     case 'missing': return `Not found in inventory${e.session_scope ? ` of ${e.session_scope}` : ''}`;

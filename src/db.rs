@@ -570,6 +570,14 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("supplier intake migration: {}", e))?;
 
+    // ==================== BATCH LOCATION OF USED-UP BOTTLES ====================
+    let repaired = crate::container_handlers::repair_batch_locations(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("batch location repair: {}", e))?;
+    if repaired > 0 {
+        log::info!("📍 {} batches no longer list the shelf of an empty bottle", repaired);
+    }
+
     // ==================== SWITCHES ====================
     crate::app_settings::run_migrations(pool)
         .await

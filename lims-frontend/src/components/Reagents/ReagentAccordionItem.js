@@ -274,6 +274,7 @@ const ReagentAccordionItem = ({
   canEdit,
   canDelete,
   canDeleteBatch,
+  canStock = false, // write-offs, placing, empty bottles (edit_batch)
   isMobile = false,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
@@ -449,6 +450,8 @@ const ReagentAccordionItem = ({
                       rooms={rooms}
                       canEdit={canEdit}
                       canDeleteBatch={canDeleteBatch}
+                      canStock={canStock}
+                      onBottleEmptied={logic.bottleEmptied}
                       
                       // Container data
                       containers={logic.containersMap[batch.id] || []}

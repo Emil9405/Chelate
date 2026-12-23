@@ -356,6 +356,7 @@ const Reagents = ({ user }) => {
               canEdit={canEditReagents()}
               canDelete={canDeleteReagents()}
               canDeleteBatch={canDeleteBatches()}
+              canStock={hasPermission('edit_batch')}
               isMobile={isCardList}
             />
           ))

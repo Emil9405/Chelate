@@ -82,7 +82,7 @@ impl FieldWhitelist {
             "supplier", "manufacturer", "received_date", "status", "location",
             "notes", "created_at", "updated_at", "days_until_expiry",
             "reagent_name", "expiration_status", "remaining_percent",
-            "container_count", "opened_count", "placed_count", "unplaced_count",
+            "container_count", "opened_count", "placed_count", "unplaced_count", "empty_count",
             "location_summary", "room_names",
         ])
     }
