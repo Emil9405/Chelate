@@ -12,6 +12,8 @@ import Badge from './Badge';
 import Button from './Button';
 import Select from './Select';
 import Input from './Input';
+import PlaceBatchModal from './PlaceBatchModal';
+import { canActOnStock } from './labels/permissions';
 
 // ==================== CONSTANTS ====================
 
@@ -113,6 +115,10 @@ const Reports = ({ user }) => {
 
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [showColumnsPanel, setShowColumnsPanel] = useState(false);
+
+  const [placing, setPlacing] = useState(null); // report row whose bottles get a shelf
+  const [notice, setNotice] = useState('');
+  const canPlace = activeReport === 'unplaced' && canActOnStock(user);
 
   const [newFilter, setNewFilter] = useState({ field: '', operator: '', value: '' });
 
@@ -249,14 +255,15 @@ const Reports = ({ user }) => {
 
   // ==================== LOAD REPORT ====================
 
-  const loadReport = useCallback(async () => {
+  // quiet: keep the table on screen (and the scroll position) while it reloads
+  const loadReport = useCallback(async ({ quiet = false } = {}) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     abortControllerRef.current = new AbortController();
 
     try {
-      setLoading(true);
+      if (!quiet) setLoading(true);
       setError('');
 
       const presetParams = {};
@@ -294,7 +301,9 @@ const Reports = ({ user }) => {
         setReportData(response.data);
         setReportMetadata(response.metadata);
         if (response.pagination) {
-          setTotalPages(response.pagination.total_pages || 1);
+          const pages = response.pagination.total_pages || 1;
+          setTotalPages(pages);
+          if (page > pages) setPage(pages); // the last row of the last page is gone
           setTotalItems(response.pagination.total || 0);
         }
       } else if (Array.isArray(response)) {
@@ -322,6 +331,7 @@ const Reports = ({ user }) => {
 
   useEffect(() => {
     setPage(1);
+    setNotice('');
   }, [activeReport, debouncedSearch, threshold, expiringDays, activeFilters]);
 
   // ==================== HANDLERS ====================
@@ -576,8 +586,8 @@ const Reports = ({ user }) => {
     }
   }, [getStatusVariant, threshold]);
 
-  const tableColumns = useMemo(() =>
-    visibleColumns.map(field => {
+  const tableColumns = useMemo(() => {
+    const cols = visibleColumns.map(field => {
       const col = availableColumns.find(c => c.field === field) || { field, label: field };
       return {
         key: field,
@@ -585,9 +595,24 @@ const Reports = ({ user }) => {
         sortable: col.sortable !== false && ALLOWED_SORT_FIELDS.has(field),
         render: (item) => renderCell(item, field),
       };
-    }),
-    [visibleColumns, availableColumns, renderCell]
-  );
+    });
+    if (canPlace) {
+      cols.push({
+        key: '_place',
+        label: '',
+        pinned: true,
+        render: (item) => (
+          <Button size="small" variant="primary"
+            onClick={() => { setNotice(''); setError(''); setPlacing(item); }}
+            aria-label={`Place ${item.reagent_name}, batch ${item.batch_number}`}
+            style={{ whiteSpace: 'nowrap' }}>
+            Place ({item.unplaced_count})
+          </Button>
+        ),
+      });
+    }
+    return cols;
+  }, [visibleColumns, availableColumns, renderCell, canPlace]);
 
   const currentFieldConfig = useMemo(() =>
     availableFields.find(f => f.field === newFilter.field),
@@ -621,7 +646,7 @@ const Reports = ({ user }) => {
           >
             📋 Columns
           </Button>
-          <Button onClick={loadReport} disabled={loading}>🔄 Refresh</Button>
+          <Button onClick={() => loadReport()} disabled={loading}>🔄 Refresh</Button>
           <Button
             onClick={() => exportReport('csv')}
             disabled={loading || exporting || !reportData.length}
@@ -855,6 +880,14 @@ const Reports = ({ user }) => {
       </div>
 
       {error && <ErrorMessage message={error} onDismiss={() => setError('')} />}
+      {notice && (
+        <div role="status" style={{
+          backgroundColor: '#f0fff4', border: '1px solid #9ae6b4', color: '#276749',
+          padding: '0.75rem 1rem', borderRadius: '8px', marginBottom: '1rem', fontSize: '0.875rem',
+        }}>
+          {notice}
+        </div>
+      )}
 
       {reportMetadata && (
         <div style={{
@@ -903,6 +936,20 @@ const Reports = ({ user }) => {
           <Button variant="secondary" onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages}>▶️</Button>
           <Button variant="secondary" onClick={() => setPage(totalPages)} disabled={page >= totalPages}>⏭️</Button>
         </div>
+      )}
+
+      {placing && (
+        <PlaceBatchModal
+          key={placing.id}
+          row={placing}
+          onPlaced={(n) => {
+            setNotice(`✓ ${placing.reagent_name}, batch ${placing.batch_number}: ${n} bottle${n === 1 ? '' : 's'} placed`);
+            setPlacing(null);
+            loadReport({ quiet: true });
+          }}
+          onClose={(changed) => { setPlacing(null); if (changed) loadReport({ quiet: true }); }}
+          onError={(message) => { setPlacing(null); loadReport({ quiet: true }).then(() => setError(message)); }}
+        />
       )}
     </div>
   );

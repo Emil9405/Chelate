@@ -315,7 +315,8 @@ pub async fn split_batch_into_containers(
 
     let pack_size = request.pack_size;
     let total = batch.quantity;
-    let n_units = (total / pack_size).ceil() as i64;
+    // 1.1 / 0.1 is 11.000000000000002: without the tolerance that is a 12th, empty bottle
+    let n_units = if total > 0.0 { ((total / pack_size - 1e-9).ceil() as i64).max(1) } else { 0 };
 
     if n_units > 1000 {
         return Err(ApiError::bad_request(
